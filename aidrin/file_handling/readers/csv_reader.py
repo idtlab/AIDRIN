@@ -5,7 +5,7 @@ from decimal import Decimal
 import numpy as np
 import pandas as pd
 
-from aidrin.file_handling.readers.base_reader import BaseFileReader
+from aidrin.file_handling.readers.base_reader import BaseFileReader, possible_rounded_integer_columns
 
 # Delimiters a file named .csv is realistically written with.
 _DELIMITERS = ",;\t|"
@@ -15,9 +15,11 @@ _SNIFF_BYTES = 64 * 1024
 
 class csvReader(BaseFileReader):
     def read(self, *, nullable=False):
-        options = {"index_col": False, "sep": self._detect_delimiter()}
+        delimiter = self._detect_delimiter()
         if not nullable:
-            return pd.read_csv(self.file_path, **options)
+            return self._read(self.file_path, delimiter)
+
+        options = {"index_col": False, "sep": delimiter}
 
         # Infer nullable integers in the C parser, before a blank can cause a
         # float conversion. Converting an already parsed frame is too late.
@@ -51,7 +53,31 @@ class csvReader(BaseFileReader):
         if len(prefix) > _SNIFF_BYTES:
             prefix = prefix[:_SNIFF_BYTES].rpartition(b"\n")[0]
         delimiter = self._detect_delimiter(prefix.decode("utf-8-sig", errors="replace"))
-        return pd.read_csv(io.BytesIO(prefix), index_col=False, sep=delimiter, nrows=rows, usecols=columns)
+        return self._read(io.BytesIO(prefix), delimiter, nrows=rows, usecols=columns)
+
+    @staticmethod
+    def _read(source, delimiter, nrows=None, usecols=None):
+        frame = pd.read_csv(source, index_col=False, sep=delimiter, nrows=nrows, usecols=usecols)
+        candidates = possible_rounded_integer_columns(frame)
+        if not candidates:
+            return frame
+        if hasattr(source, "seek"):
+            source.seek(0)
+        # Read only suspect columns as text so a blank cell cannot cause
+        # binary64 rounding before the exact integer conversion.
+        raw = pd.read_csv(source, index_col=False, sep=delimiter, nrows=nrows, usecols=candidates, dtype="string")
+        for name in candidates:
+            values = raw[name].dropna().str.strip()
+            if not values.str.fullmatch(r"[+-]?[0-9]+").all():
+                continue
+            integers = [int(value) if not pd.isna(value) else None for value in raw[name]]
+            dtype = "UInt64" if max(value for value in integers if value is not None) > 2**63 - 1 else "Int64"
+            try:
+                frame[name] = pd.array(integers, dtype=dtype)
+            except (OverflowError, TypeError, ValueError):
+                # Integers outside both native 64-bit ranges stay exact as text.
+                frame[name] = raw[name]
+        return frame
 
     def _detect_delimiter(self, sample=None):
         """Delimiter reported by csv.Sniffer, or comma when it cannot tell.
