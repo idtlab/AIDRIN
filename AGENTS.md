@@ -82,7 +82,8 @@ aidrin add-custom-module my_audit --dir ./    # scaffold a custom metric/remedy
 Library metric keys use underscores (`class_imbalance`); CLI subcommands use hyphens
 (`class-imbalance`); `cli.py` registers subparsers via `metric_name.replace("_", "-")`, so
 `aidrin run class_imbalance` is an invalid choice. The bare form without `run` accepts either.
-Run failures surface in the JSON output; do not rely on the exit code alone.
+A failed run (result carries `ErrorType`) exits 1 and still prints its JSON. A plain `{"Error": ...}`
+(metric can't score the input) and a per-metric error inside `batch` exit 0.
 
 ### Agentic pipeline (optional)
 Needs `[agentic]` installed and a key for one provider — OpenRouter (`OPENROUTER_API_KEY`)

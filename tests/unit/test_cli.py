@@ -996,6 +996,87 @@ class TestCLIErrorHandling(unittest.TestCase):
         self.assertNotEqual(code, 0)
 
 
+class TestLocalFailuresExitNonZero(unittest.TestCase):
+    """A result carrying ``ErrorType`` is a failed run and exits 1 (issue #296).
+
+    The JSON still goes to stdout so scripts that parse it keep working. A plain
+    ``{"Error": ...}`` is a metric declining to score the input and exits 0.
+    """
+
+    ERROR_RESULT = {"Error": "Target feature 'nosuchcol' not found in the dataset", "ErrorType": "Validation Error"}
+    METRIC_ERROR_RESULT = {"Error": "No numerical features found in the dataset."}
+
+    def setUp(self):
+        self.csv = _write_csv(_sample_df())
+
+    def tearDown(self):
+        _clean(self.csv)
+
+    def _assert_failed_with_json(self, out, err, code):
+        self.assertEqual(code, 1)
+        self.assertEqual(json.loads(out)["ErrorType"], "Validation Error")
+        self.assertIn("Validation Error: Target feature 'nosuchcol' not found", err)
+
+    def test_real_validation_error_exits_1(self):
+        out, err, code = _run_cli("run", "class-imbalance", self.csv, "nosuchcol")
+        self._assert_failed_with_json(out, err, code)
+
+    def test_run_error_result_exits_1(self):
+        with patch("aidrin.headless.api.run_metric", return_value=self.ERROR_RESULT):
+            out, err, code = _run_cli("run", "completeness", self.csv)
+        self._assert_failed_with_json(out, err, code)
+
+    def test_shortcut_error_result_exits_1(self):
+        with patch("aidrin.headless.api.run_metric", return_value=self.ERROR_RESULT):
+            out, err, code = _run_cli("completeness", self.csv)
+        self._assert_failed_with_json(out, err, code)
+
+    def test_data_quality_error_result_exits_1_instead_of_summarizing(self):
+        with patch("aidrin.headless.api.run_data_quality", return_value=self.ERROR_RESULT):
+            out, err, code = _run_cli("data-quality", self.csv)
+        self._assert_failed_with_json(out, err, code)
+        self.assertNotIn("Data Quality Summary", out)
+
+    def test_summarize_error_result_exits_1(self):
+        with patch("aidrin.headless.api.summarize_dataset", return_value=self.ERROR_RESULT):
+            out, err, code = _run_cli("summarize", self.csv, "--summary")
+        self._assert_failed_with_json(out, err, code)
+
+    def test_batch_error_result_exits_1(self):
+        config = _write_json({"file-path": self.csv, "metrics": ["completeness"]})
+        try:
+            with patch("aidrin.headless.api.run_batch_metrics", return_value=self.ERROR_RESULT):
+                out, err, code = _run_cli("batch", config)
+        finally:
+            _clean(config)
+        self._assert_failed_with_json(out, err, code)
+
+    def test_batch_per_metric_error_still_exits_0(self):
+        config = _write_json({"file-path": self.csv, "metrics": ["completeness"]})
+        result = {"completeness": dict(self.ERROR_RESULT)}
+        try:
+            with patch("aidrin.headless.api.run_batch_metrics", return_value=result):
+                out, _err, code = _run_cli("batch", config)
+        finally:
+            _clean(config)
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(out)["completeness"]["ErrorType"], "Validation Error")
+
+    def test_error_result_still_written_to_output_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "out.json"
+            with patch("aidrin.headless.api.run_metric", return_value=self.ERROR_RESULT):
+                _out, _err, code = _run_cli("run", "completeness", self.csv, "-o", str(target))
+            self.assertEqual(code, 1)
+            self.assertEqual(json.loads(target.read_text())["ErrorType"], "Validation Error")
+
+    def test_plain_error_result_exits_0(self):
+        with patch("aidrin.headless.api.run_metric", return_value=self.METRIC_ERROR_RESULT):
+            out, _err, code = _run_cli("run", "outliers", self.csv)
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(out), self.METRIC_ERROR_RESULT)
+
+
 # ===========================================================================
 # selected-keys (HDF5 / Zarr)
 # ===========================================================================

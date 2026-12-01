@@ -174,12 +174,27 @@ def _fail_on_remote_error(result: object, remote_opts) -> None:
     an error nested under one metric is that metric failing, which the local
     path also reports in its JSON without failing the run.
     """
-    if remote_opts is None or not isinstance(result, dict):
+    if remote_opts is None:
         return
-    if "ErrorType" not in result:
-        return
-    error = result.get("Error", "remote execution failed")
     # stdout stays for results only.
+    _exit_if_failed(result, default_message="remote execution failed")
+
+
+def _is_failed_run(result: object) -> bool:
+    """True when the runner's ``except`` wrapper caught a raised exception.
+
+    See ``_fail_on_remote_error`` for why ``ErrorType``, not ``Error``, marks
+    a failure. Only the top level counts, so a batch with one failed metric
+    still succeeds and reports that metric's error in its JSON.
+    """
+    return isinstance(result, dict) and "ErrorType" in result
+
+
+def _exit_if_failed(result: object, default_message: str = "metric failed") -> None:
+    """Exit 1 on a failed run, after the caller has printed the result JSON."""
+    if not _is_failed_run(result):
+        return
+    error = result.get("Error", default_message)
     sys.stderr.write(f"Error: {result['ErrorType']}: {error}\n")
     raise SystemExit(1)
 
@@ -1315,10 +1330,11 @@ def main() -> None:
                 _fail_on_remote_error(result, remote_opts)
                 rounded = _round_floats(result)
                 _write_output_file(rounded, getattr(args, "output", None))
-                if getattr(args, "detail", True):
+                if getattr(args, "detail", True) or _is_failed_run(result):
                     _dump_result(rounded)
                 else:
                     _summarize_metric(metric_key, result)
+                _exit_if_failed(result)
                 return
 
             # Custom metrics/remedies
@@ -1353,10 +1369,11 @@ def main() -> None:
                 )
                 rounded = _round_floats(result)
                 _write_output_file(rounded, getattr(args, "output", None))
-                if getattr(args, "detail", True):
+                if getattr(args, "detail", True) or _is_failed_run(result):
                     _dump_result(rounded)
                 else:
                     _summarize_metric(args.name.strip().lower(), result)
+                _exit_if_failed(result)
                 return
 
         # Top-level metric shortcut (e.g., `aidrin completeness ...`)
@@ -1375,10 +1392,11 @@ def main() -> None:
                     **_build_run_kwargs(args),
                 )
             _fail_on_remote_error(result, remote_opts)
-            if getattr(args, "detail", True):
+            if getattr(args, "detail", True) or _is_failed_run(result):
                 _dump_result(_round_floats(result))
             else:
                 _summarize_metric(args.command, result)
+            _exit_if_failed(result)
             return
 
         if args.command == "batch":
@@ -1399,6 +1417,7 @@ def main() -> None:
             rounded = _round_floats(result)
             _write_output_file(rounded, getattr(args, "output", None))
             _dump_result(rounded)
+            _exit_if_failed(result)
             return
 
         if args.command == "summarize":
@@ -1412,10 +1431,11 @@ def main() -> None:
             _fail_on_remote_error(result, remote_opts)
             rounded = _round_floats(result)
             _write_output_file(rounded, getattr(args, "output", None))
-            if args.human_readable:
+            if args.human_readable and not _is_failed_run(result):
                 _print_summary_table(result, args.file_path)
             else:
                 _dump_result(rounded)
+            _exit_if_failed(result)
             return
 
         if args.command == "data-quality":
@@ -1430,10 +1450,11 @@ def main() -> None:
             _fail_on_remote_error(result, remote_opts)
             rounded = _round_floats(result)
             _write_output_file(rounded, getattr(args, "output", None))
-            if args.detail:
+            if args.detail or _is_failed_run(result):
                 _dump_result(rounded)
             else:
                 _summarize_data_quality(result)
+            _exit_if_failed(result)
             return
 
         if args.command == "inventory":

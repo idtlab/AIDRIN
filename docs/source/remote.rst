@@ -48,7 +48,8 @@ The one exception is ``aidrin remote batch``: ``config.yaml`` is a path on
 endpoint.
 
 Exit codes match the local commands: a run that fails on the endpoint prints
-the error on stderr and exits 1, leaving stdout empty.
+the error on stderr and exits 1. Unlike a local failed run, it leaves stdout
+empty.
 
 One output shape does differ. When a batch config sets ``save_images: true``,
 a local run writes the image files and then strips the visualization keys from
