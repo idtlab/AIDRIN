@@ -1,0 +1,12 @@
+{
+  "Completeness scores": {
+    "demo_age": 1.0,
+    "demo_sex": 1.0,
+    "demo_zip": 1.0,
+    "demo_hours": 1.0,
+    "demo_income": 0.97,
+    "demo_score": 0.99,
+    "demo_label": 1.0
+  },
+  "Overall Completeness": 0.9943
+}

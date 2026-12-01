@@ -1,0 +1,13 @@
+{
+  "objects": [
+    "demo_age",
+    "demo_sex",
+    "demo_zip",
+    "demo_hours",
+    "demo_income",
+    "demo_score",
+    "demo_label"
+  ],
+  "container": "aidrin_demo",
+  "pdc_tmpdir": "/Users/hiniduma.1/pdc/run/pdc_tmp"
+}

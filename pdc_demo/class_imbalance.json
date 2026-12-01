@@ -1,0 +1,6 @@
+{
+  "Imbalance degree": {
+    "Imbalance Degree score": 0.6,
+    "Description": "The Imbalance Degree (ID) is a ratio that quantifies class imbalance by comparing the observed distribution to both uniform and perfectly skewed distributions. A value of 0 indicates perfect balance, while higher values indicate greater imbalance relative to the worst possible scenario for that number of minority classes."
+  }
+}
