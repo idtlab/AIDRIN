@@ -5,12 +5,14 @@ a file whose attribute pickle calls ``os.system`` and assert that AIDRIN's
 HDF5 path refuses it while still reading legitimate pandas stores.
 """
 
+import importlib
 import logging
 import os
 import pickle
 import subprocess
 import sys
 import textwrap
+from zoneinfo import ZoneInfo
 
 import pandas as pd
 import pytest
@@ -210,3 +212,80 @@ def test_legitimate_store_still_reads(tmp_path):
     read_back = hdf5Reader(str(path), logging.getLogger(__name__)).read()
     assert list(read_back.columns) == ["value", "label"]
     assert len(read_back) == 3
+
+
+@pytest.mark.parametrize("fmt", ["fixed", "table"])
+@pytest.mark.parametrize("tz", ["Europe/Berlin", ZoneInfo("UTC")])
+def test_zoneinfo_store_round_trips(tmp_path, fmt, tz):
+    """pandas 3 stores named timezones as ZoneInfo, which unpickles via getattr."""
+    index = pd.date_range("2024-01-01", periods=3, freq="D", tz=tz, name="t")
+    frame = pd.DataFrame({"value": [1.5, 2.5, 3.5]}, index=index)
+    path = tmp_path / f"zoneinfo_{fmt}.h5"
+    frame.to_hdf(path, key="df", format=fmt)
+
+    with open_hdf_store(path) as store:
+        loaded = store.get("/df")
+    pd.testing.assert_frame_equal(loaded, frame, check_freq=False)
+
+    read_back = hdf5Reader(str(path), logging.getLogger(__name__)).read()
+    assert read_back is not None
+    assert list(read_back.columns) == ["value"]
+
+
+def test_unpickler_limits_getattr_to_zoneinfo_unpickle():
+    """getattr is allowed for ZoneInfo._unpickle only, not other attributes."""
+    allowed = b"c__builtin__\ngetattr\n(czoneinfo\nZoneInfo\nV_unpickle\ntR(VUTC\nI01\ntR."
+    assert _RestrictedPickleModule.loads(allowed) is ZoneInfo("UTC")
+
+    refused = b"c__builtin__\ngetattr\n(czoneinfo\nZoneInfo\nVfrom_file\ntR."
+    with pytest.raises(UnsafeHDF5Attribute):
+        _RestrictedPickleModule.loads(refused)
+
+
+@pytest.mark.parametrize(
+    "module, cls",
+    [
+        ("dateutil.tz.tz", "tzutc"),
+        ("tables.filters", "Filters"),
+        ("zoneinfo", "ZoneInfo"),
+    ],
+)
+def test_unpickler_refuses_build_on_allowed_class(module, cls):
+    """BUILD with a slot state calls setattr on its target, here the class itself.
+
+    The C unpickler would let a file overwrite attributes of any mutable
+    allowed class for the rest of the process.
+    """
+    target = getattr(importlib.import_module(module), cls)
+    payload = f"c{module}\n{cls}\n(N(dVpoisoned\nI99\nstb.".encode()
+    with pytest.raises(UnsafeHDF5Attribute):
+        _RestrictedPickleModule.loads(payload)
+    assert not hasattr(target, "poisoned")
+
+
+def test_reader_refuses_store_whose_object_block_is_rejected(tmp_path, caplog):
+    """A rejected ObjectAtom must not fall back to walking pandas' raw blocks.
+
+    That walk returns axis labels and pickle bytes as rows, so the metrics
+    would score storage internals instead of reporting an unreadable file.
+    """
+    sentinel = tmp_path / "SENTINEL_BLOCK"
+    path = tmp_path / "poisoned_block.h5"
+    pd.DataFrame({"name": ["a", None, 3], "v": [1.0, 2.0, 3.0]}).to_hdf(path, key="df", format="fixed")
+    install()
+    with tables.open_file(str(path), mode="a") as handle:
+        block = next(node for node in handle.walk_nodes("/df") if isinstance(node, tables.VLArray))
+        attrs = {name: block._v_attrs[name] for name in block._v_attrs._v_attrnamesuser}
+        parent, name = block._v_parent, block._v_name
+        block._f_remove()
+        replacement = handle.create_vlarray(parent, name, tables.ObjectAtom())
+        replacement.append(_Payload(sentinel))
+        for key, value in attrs.items():
+            replacement._v_attrs[key] = value
+
+    with caplog.at_level(logging.ERROR):
+        result = hdf5Reader(str(path), logging.getLogger(__name__)).read()
+
+    assert result is None
+    assert not sentinel.exists()
+    assert any("Could not decode pandas HDFStore" in message for message in caplog.messages)
