@@ -42,7 +42,7 @@ class CollectionMember:
     def display_name(self):
         return self.name or Path(self.path).name
 
-    def load(self):
+    def load(self, *, stacked=False):
         # Reuse the same format aliases as CLI/library calls. Import lazily to
         # avoid a dependency cycle while the metric registry is being imported.
         from aidrin.headless.runners import _normalize_file_type
@@ -51,10 +51,10 @@ class CollectionMember:
         file_type = _normalize_file_type(self.file_type, self.path)
         try:
             with using_builtin_readers():
-                frame = read_file((self.path, self.display_name, file_type, []), write_cache=False)
+                frame = read_file((self.path, self.display_name, file_type, []), write_cache=False, nullable_csv=stacked)
         except Exception as exc:
             logger.exception("Collection member read failed: %s", self.id)
-            raise ValueError(f"{self.display_name}: unable to read a table; verify its format and dataset layout") from exc
+            raise ValueError(f"{self.display_name}: unable to read a table; verify its format and dataset layout: {exc}") from exc
         if not isinstance(frame, pd.DataFrame) or frame.empty or not frame.columns.is_unique:
             raise ValueError(f"{self.display_name}: expected a non-empty table with unique columns")
         result_labels = {str(column) for column in frame.columns}
@@ -122,25 +122,49 @@ class CollectionTable:
         return frame
 
 
+def _stack_dtype(dtype):
+    # Only equate nullable/NumPy numeric storage. Other extension dtype
+    # metadata (for example timestamp timezones) remains part of the schema.
+    return getattr(dtype, "numpy_dtype", dtype) if pd.api.types.is_numeric_dtype(dtype) else dtype
+
+
 def make_collection_table(members, frames):
-    """Stack equal schemas without sorting, coercing types, or dropping members.
+    """Stack compatible schemas without sorting or converting observed values.
 
     Column order follows the first member. Reordered columns are aligned by
-    name, but names and parsed dtypes must match exactly. This deliberately
-    refuses implicit numeric conversions that can round large integer ticks.
+    name. Nullable and NumPy versions of the same numeric dtype are compatible;
+    other dtype differences are rejected, including integer/float promotion
+    that could round large integer ticks. Wholly missing numeric columns can
+    adopt the dtype of an observed counterpart without converting any values.
     """
     first = frames[0]
+    for member, frame in zip(members, frames):
+        if set(frame.columns) != set(first.columns):
+            raise ValueError(f"{member.display_name}: stacked inputs must have the same column names")
+    # A wholly missing numeric column has no observed values to infer from.
+    # Use the first populated member's dtype, regardless of selection order.
+    references = {column: next((frame[column] for frame in frames if frame[column].notna().any()), first[column])
+                  for column in first.columns}
     sources = []
     offset = 0
     aligned = []
     for member, frame in zip(members, frames):
-        if set(frame.columns) != set(first.columns):
-            raise ValueError(f"{member.display_name}: stacked inputs must have the same column names")
-        if any(frame[column].dtype != first[column].dtype for column in first.columns):
-            raise ValueError(f"{member.display_name}: stacked inputs must have the same parsed column dtypes")
+        aligned_frame = frame.loc[:, first.columns].copy()
+        for column, reference in references.items():
+            if _stack_dtype(frame[column].dtype) == _stack_dtype(reference.dtype):
+                continue
+            if not (frame[column].isna().all() and pd.api.types.is_numeric_dtype(frame[column].dtype)
+                    and pd.api.types.is_numeric_dtype(reference.dtype)):
+                raise ValueError(f"{member.display_name}: stacked inputs must have the same parsed column dtypes")
+            dtype = reference.dtype
+            if dtype.kind in "iu":
+                dtype = f"{'U' if dtype.kind == 'u' else ''}Int{dtype.itemsize * 8}"
+            elif dtype.kind == "b":
+                dtype = "boolean"
+            aligned_frame[column] = pd.Series(None, index=frame.index, dtype=dtype)
         sources.append({"id": member.id, "name": member.display_name, "start_row": offset, "row_count": len(frame)})
         offset += len(frame)
-        aligned.append(frame.loc[:, first.columns])
+        aligned.append(aligned_frame)
     return CollectionTable(pd.concat(aligned, ignore_index=True), sources)
 
 

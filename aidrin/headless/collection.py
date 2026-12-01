@@ -98,7 +98,7 @@ def run_collection_metrics(files, metrics, mode="independent"):
     """Assess an explicit ordered selection with registered tabular metrics.
 
     Independent mode isolates each member, including load failures. Stacked
-    mode requires every member to load with the same columns and dtypes; any
+    mode requires every member to load with the same columns and compatible dtypes; any
     load/schema failure raises before metrics run. Metric failures are explicit
     per-dataset errors. All execution is sequential and in memory. Source
     columns are opt-in for each metric, never silently added to measurements.
@@ -110,7 +110,7 @@ def run_collection_metrics(files, metrics, mode="independent"):
     selection = [{"id": member.id, "name": member.display_name} for member in members]
     datasets = []
     if mode == "stacked":
-        frames = [member.load() for member in members]
+        frames = [member.load(stacked=True) for member in members]
         datasets.append(_assess(make_collection_table(members, frames), requests))
     else:
         for member in members:

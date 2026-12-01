@@ -9,7 +9,7 @@ from unittest.mock import patch
 import pandas as pd
 import pytest
 
-from aidrin.file_handling.collection import CollectionMember, load_collection_config
+from aidrin.file_handling.collection import CollectionMember, load_collection_config, make_collection_table
 from aidrin.file_handling.file_parser import read_file, using_loaded_table
 from aidrin.headless.api import METRIC_REGISTRY, run_collection_metrics
 
@@ -223,3 +223,193 @@ def test_stacked_duplicity_distinguishes_json_objects_from_arrays_of_pairs(tmp_p
     for ordered in (files, files[::-1]):
         result = run_collection_metrics(ordered, [{"name": "duplicity"}], "stacked")["datasets"][0]
         assert result["metrics"]["duplicity"]["Duplicity scores"]["Overall duplicity of the dataset"] == 0
+
+
+@pytest.mark.parametrize("cache", ["disabled", "cold", "warm"])
+@pytest.mark.parametrize("duplicate", [False, True])
+@pytest.mark.parametrize("first_id", [9007199254740992, 9007199254740993])
+def test_stacked_csv_preserves_large_integers_missing_masks_and_real_duplicates(tmp_path, monkeypatch, cache, duplicate, first_id):
+    from aidrin.file_handling.file_parser import _frame_cache_path
+
+    monkeypatch.setenv("AIDRIN_FRAME_CACHE", "0" if cache == "disabled" else "1")
+    second_id = 9007199254740993 if first_id == 9007199254740992 else 9007199254740992
+    contents = [f"id,age,income\n{first_id},5,7\n,,8\n",
+                f"id,age,income\n{second_id},5,7\n9,6,\n" + (f"{first_id},5,7\n" if duplicate else "")]
+    files = []
+    caches = {}
+    for name, content in zip(("a", "b"), contents):
+        path = tmp_path / f"{name}.csv"
+        path.write_text(content, encoding="utf-8")
+        files.append(CollectionMember(name, str(path)))
+        if cache == "warm":
+            # Populate the ordinary reader cache, including its float inference.
+            read_file((str(path), path.name, ".csv"))
+            sidecar = Path(_frame_cache_path(str(path)))
+            caches[sidecar] = sidecar.read_bytes()
+
+    table = make_collection_table(files, [member.load(stacked=True) for member in files])
+    expected = pd.DataFrame({
+        "id": pd.array([first_id, None, second_id, 9] + ([first_id] if duplicate else []), dtype="Int64"),
+        "age": pd.array([5, None, 5, 6] + ([5] if duplicate else []), dtype="Int64"),
+        "income": pd.array([7, 8, 7, None] + ([7] if duplicate else []), dtype="Int64"),
+    })
+    pd.testing.assert_frame_equal(table.frame, expected)
+    assert table.frame.isna().sum().to_dict() == {"id": 1, "age": 1, "income": 1}
+    assert table.frame.duplicated().tolist() == [False] * 4 + ([True] if duplicate else [])
+
+    # Exercise the public CLI and inspect JSON, not just the exit status.
+    from aidrin.headless.cli import main
+
+    manifest = tmp_path / "collection.json"
+    manifest.write_text(json.dumps({"files": [{"id": f.id, "path": f.path} for f in files], "mode": "stacked",
+                                    "metrics": [{"name": n} for n in ("completeness", "duplicity", "outliers")]}))
+    output = io.StringIO()
+    with patch("sys.argv", ["aidrin", "collection", str(manifest)]), patch("sys.stdout", output):
+        main()
+    dataset = json.loads(output.getvalue())["datasets"][0]
+    assert dataset["status"] == "ok"
+    assert dataset["sources"] == [
+        {"id": "a", "name": "a.csv", "start_row": 0, "row_count": 2},
+        {"id": "b", "name": "b.csv", "start_row": 2, "row_count": 2 + duplicate},
+    ]
+    expected_score = (3 + duplicate) / (4 + duplicate)
+    assert dataset["metrics"]["completeness"]["Completeness scores"] == dict.fromkeys(expected.columns, expected_score)
+    assert dataset["metrics"]["duplicity"]["Duplicity scores"]["Overall duplicity of the dataset"] == duplicate / (4 + duplicate)
+    for sidecar, original in caches.items():
+        assert sidecar.read_bytes() == original
+    if cache != "warm":
+        assert not list(tmp_path.glob("*.aidrin.feather"))
+    assert [Path(f.path).read_text() for f in files] == contents
+
+
+def test_stacked_csv_preserves_an_odd_large_integer_before_any_float_parse(tmp_path):
+    path = tmp_path / "large.csv"
+    path.write_text("id,other\n9007199254740993,1\n,2\n")
+    member = CollectionMember("a", str(path))
+    assert member.load(stacked=True)["id"].tolist() == [9007199254740993, pd.NA]
+    # Independent mode and existing read_file callers retain their original parsing.
+    ordinary = read_file((str(path), path.name, ".csv"))
+    pd.testing.assert_frame_equal(member.load(), ordinary)
+    assert ordinary["id"].dtype == "float64"
+
+
+@pytest.mark.parametrize("values", [("1.25", "2.5"), ("0.1", "2.5e-1"), ("hello", "world")])
+def test_stacked_csv_refuses_incompatible_types_with_valid_decimal_and_text_controls(tmp_path, values):
+    files = []
+    for name, value in zip(("a", "b"), values):
+        path = tmp_path / f"{name}.csv"
+        path.write_text(f"x,y\n{value},1\n,2\n")
+        files.append(CollectionMember(name, str(path)))
+    result = run_collection_metrics(files, [{"name": "completeness"}], "stacked")
+    assert result["datasets"][0]["status"] == "ok"
+    Path(files[1].path).write_text("x,y\n1,1\n,2\n")
+    with pytest.raises(ValueError, match="same parsed column dtypes"):
+        run_collection_metrics(files, [{"name": "completeness"}], "stacked")
+
+
+def test_stacked_csv_rejects_a_decimal_column_that_rounds_integer_tokens(tmp_path):
+    path = tmp_path / "lossy.csv"
+    path.write_text("x,y\n9007199254740993,1\n1.5,2\n")
+    with pytest.raises(ValueError, match="lose numeric precision"):
+        run_collection_metrics([CollectionMember("a", str(path))], [{"name": "duplicity"}], "stacked")
+
+
+def test_stacked_csv_does_not_change_unsigned_missing_masks(tmp_path):
+    path = tmp_path / "unsigned.csv"
+    path.write_text("x,y\n18446744073709551615,1\n,2\n")
+    # The C parser may return strings including an empty string instead of NA.
+    # Refuse this unsupported parse rather than silently report full completeness.
+    with pytest.raises(ValueError, match="changed missing values"):
+        run_collection_metrics([CollectionMember("a", str(path))], [{"name": "completeness"}], "stacked")
+
+
+@pytest.mark.parametrize("suffix", [".parquet", ".xlsx", ".json"])
+def test_stacked_csv_remains_compatible_with_other_numeric_table_formats(tmp_path, suffix):
+    frame = pd.DataFrame({"id": [1, 2], "value": [1.25, 2.5], "label": ["hello", "world"]})
+    csv = tmp_path / "a.csv"
+    other = tmp_path / f"b{suffix}"
+    frame.to_csv(csv, index=False)
+    if suffix == ".parquet":
+        frame.to_parquet(other, index=False)
+    elif suffix == ".xlsx":
+        frame.to_excel(other, index=False)
+    else:
+        frame.to_json(other, orient="records")
+    result = run_collection_metrics([CollectionMember("a", str(csv)), CollectionMember("b", str(other))],
+                                    [{"name": "duplicity"}], "stacked")
+    assert result["datasets"][0]["status"] == "ok"
+    assert result["datasets"][0]["metrics"]["duplicity"]["Duplicity scores"]["Overall duplicity of the dataset"] == .5
+
+
+@pytest.mark.parametrize("suffix", [".0", "e0"])
+def test_stacked_csv_cli_rejects_large_decimal_ids_that_would_become_false_duplicates(tmp_path, suffix):
+    from aidrin.headless.cli import main
+
+    (tmp_path / "a.csv").write_text(f"id,age,income\n9007199254740992{suffix},5,7\n,,8\n")
+    (tmp_path / "b.csv").write_text(f"id,age,income\n9007199254740993{suffix},5,7\n9,6,\n")
+    manifest = tmp_path / "collection.json"
+    manifest.write_text(json.dumps({"files": [{"id": n, "path": f"{n}.csv"} for n in ("a", "b")], "mode": "stacked",
+                                    "metrics": [{"name": "duplicity"}]}))
+    errors = io.StringIO()
+    with patch("sys.argv", ["aidrin", "collection", str(manifest)]), patch("sys.stderr", errors), pytest.raises(SystemExit) as exc:
+        main()
+    assert exc.value.code == 1
+    assert "lose numeric precision" in errors.getvalue()
+
+
+def test_stacked_csv_rejects_excess_decimal_precision_but_preserves_round_trip_decimals(tmp_path):
+    path = tmp_path / "decimals.csv"
+    path.write_text("x,y\n1.234567890123456789,1\n0.1,2\n")
+    member = CollectionMember("a", str(path))
+    with pytest.raises(ValueError, match="lose numeric precision"):
+        member.load(stacked=True)
+    path.write_text("x,y\n0.3066101993807091,1\n0.1,2\n")
+    assert member.load(stacked=True)["x"].tolist() == [0.3066101993807091, 0.1]
+
+
+def test_numeric_dtype_compatibility_does_not_erase_other_extension_metadata(tmp_path):
+    import pyarrow as pa
+
+    frames = [pd.DataFrame({"time": pd.array([pd.Timestamp("2026-01-01", tz=zone)],
+                                           dtype=pd.ArrowDtype(pa.timestamp("ns", tz=zone)))})
+              for zone in ("UTC", "America/New_York")]
+    files = members(tmp_path, frames)
+    with pytest.raises(ValueError, match="same parsed column dtypes"):
+        run_collection_metrics(files, [{"name": "duplicity"}], "stacked")
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("observed", ["1.25", "9007199254740993"])
+def test_stacked_numeric_column_can_be_wholly_missing_in_one_member(tmp_path, reverse, observed):
+    (tmp_path / "a.csv").write_text(f"x,y\n{observed},1\n,2\n")
+    (tmp_path / "b.csv").write_text("x,y\n,3\n,4\n")
+    files = [CollectionMember(name, str(tmp_path / f"{name}.csv")) for name in ("a", "b")]
+    if reverse:
+        files.reverse()
+    originals = [member.load(stacked=True) for member in files]
+    snapshots = [frame.copy(deep=True) for frame in originals]
+    table = make_collection_table(files, originals)
+    assert len(table.frame) == 4
+    assert table.frame["x"].isna().tolist() == ([True, True, False, True] if reverse else [False, True, True, True])
+    assert table.frame["x"].dropna().tolist() == [float(observed) if "." in observed else int(observed)]
+    for original, snapshot in zip(originals, snapshots):
+        pd.testing.assert_frame_equal(original, snapshot)
+    result = run_collection_metrics(files, [{"name": "completeness"}, {"name": "duplicity"}, {"name": "outliers"}], "stacked")
+    dataset = result["datasets"][0]
+    assert dataset["status"] == "ok"
+    assert dataset["metrics"]["completeness"]["Completeness scores"] == {"x": .25, "y": 1.}
+    assert [s["start_row"] for s in dataset["sources"]] == [0, 2]
+
+
+def test_stacked_csv_and_excel_text_missing_values_keep_duplicate_identity(tmp_path):
+    csv = tmp_path / "a.csv"
+    excel = tmp_path / "b.xlsx"
+    csv.write_text('x\nhello\n""\nworld\n')
+    pd.DataFrame({"x": ["hello", None, "world"]}).to_excel(excel, index=False)
+    files = [CollectionMember("a", str(csv)), CollectionMember("b", str(excel))]
+    for ordered in (files, files[::-1]):
+        result = run_collection_metrics(ordered, [{"name": "duplicity"}, {"name": "completeness"}], "stacked")
+        dataset = result["datasets"][0]
+        assert dataset["status"] == "ok"
+        assert dataset["metrics"]["duplicity"]["Duplicity scores"]["Overall duplicity of the dataset"] == .5
+        assert dataset["metrics"]["completeness"]["Completeness scores"] == {"x": pytest.approx(2 / 3)}

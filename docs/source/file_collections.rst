@@ -39,7 +39,12 @@ shown in the top bar.
 * **Analyze each file independently** applies the selected checks to each file.
   An unreadable file is reported separately.
 * **Stack rows into one dataset** checks the combined rows, in the selected
-  order. Every file must load with the same column names and parsed dtypes.
+  order. Every file must load with the same column names and compatible
+  parsed dtypes. CSV integers use nullable dtypes, so blanks in different
+  numeric columns do not force integer-to-float conversion. Nullable and
+  NumPy versions of the same numeric dtype are compatible. An entirely blank
+  numeric column adopts the type of a populated counterpart. Integer/decimal
+  or other type mismatches are rejected rather than coerced.
   For duplicity, this includes duplicates that appear across source files.
   For outliers, the thresholds use the combined data.
 
@@ -59,14 +64,58 @@ the config file's directory. Python callers can pass the same inputs to
 ``list_collection_metrics`` and ``run_file_collection``, using files already
 accessible to the MCP server.
 
+For example, create these three files in the same directory.
+
+Save as ``a.csv``:
+
+.. code-block:: text
+
+    id,age,income
+    1,25,50000
+    2,,60000
+
+Save as ``b.csv``:
+
+.. code-block:: text
+
+    id,age,income
+    1,25,50000
+    3,40,
+
+Save as ``collection.json``:
+
+.. code-block:: json
+
+    {
+      "files": [{"id": "a", "path": "a.csv"}, {"id": "b", "path": "b.csv"}],
+      "mode": "stacked",
+      "metrics": [{"name": "completeness"}, {"name": "duplicity"}, {"name": "outliers"}]
+    }
+
+Run from that directory:
+
+.. code-block:: bash
+
+    aidrin collection collection.json -o results.json
+
+Each metric request is an object with a ``name``, optional ``parameters``
+object, and optional ``source_columns`` list, rather than a bare metric name.
+This example produces one combined dataset with four rows, completeness
+scores of 1.0 for ``id`` and 0.75 for both ``age`` and ``income``, and duplicity
+of 0.25. Its source offsets are 0 and 2. Set ``mode`` to ``independent`` to
+assess the two files separately with the same metric requests.
+
 Metrics opt in via the headless registry's ``collection_modes`` contract. Each
 metric receives a private copy of its input table through the existing reader.
 An assessment returns ordered ``selection``, ``datasets``, and ``summary``.
 Source positions use zero-based offsets in the parsed table. Metrics that
 need source metadata can advertise support for reserved source columns.
 Completeness, duplicity, and outliers use only measurement columns. Undefined
-scores are represented as JSON ``null``. Collection reads can reuse existing
-frame caches and leave source directories unchanged.
+scores are represented as JSON ``null``. Collection reads leave source
+directories unchanged. Stacked CSV reads reparse the source without using
+ordinary frame caches, which may contain integers already rounded by float
+inference. CSV inputs whose missing masks or integer precision cannot be
+preserved are rejected. Other collection reads can reuse existing frame caches.
 
 Collection analysis currently accepts local tables from built-in readers.
 Custom-loader inputs, native HDF5/Zarr dataset selection, and remote collection
