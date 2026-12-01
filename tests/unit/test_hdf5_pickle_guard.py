@@ -8,6 +8,9 @@ HDF5 path refuses it while still reading legitimate pandas stores.
 import logging
 import os
 import pickle
+import subprocess
+import sys
+import textwrap
 
 import pandas as pd
 import pytest
@@ -55,6 +58,19 @@ def _malicious_object_array(tmp_path):
     return path, sentinel
 
 
+def _poisoned_pandas_store(tmp_path):
+    """A readable pandas store whose frame group also carries the payload."""
+    sentinel = tmp_path / "SENTINEL_STORE"
+    path = tmp_path / "poisoned.h5"
+    frame = pd.DataFrame({"value": [1.0, 2.0, 3.0], "label": ["a", "b", "c"]})
+    frame.to_hdf(path, key="df", format="table")
+    install()
+    with tables.open_file(str(path), mode="a") as handle:
+        handle.get_node("/df")._v_attrs.description = _Payload(sentinel)
+    assert not sentinel.exists()
+    return path, sentinel, frame
+
+
 def test_guard_blocks_attribute_payload(tmp_path):
     """PyTables degrades a refused pickle to its raw bytes, so the read is safe."""
     path, sentinel = _malicious_store(tmp_path)
@@ -79,11 +95,98 @@ def test_unpickler_refuses_disallowed_global():
         _RestrictedPickleModule.loads(payload)
 
 
-def test_reader_does_not_execute_attribute_payload(tmp_path, caplog):
-    path, sentinel = _malicious_store(tmp_path)
+def test_unpickler_refuses_dotted_global():
+    """Protocol 4 walks dotted names, so a dot in the name must be refused.
+
+    ``zoneinfo._tzpath`` sits in an allowed tree and imports ``os``, so
+    ``os.system`` would resolve through it if only the module were checked.
+    """
+    payload = (
+        pickle.PROTO
+        + b"\x04"
+        + pickle.SHORT_BINUNICODE
+        + bytes([len("zoneinfo._tzpath")])
+        + b"zoneinfo._tzpath"
+        + pickle.SHORT_BINUNICODE
+        + bytes([len("os.system")])
+        + b"os.system"
+        + pickle.STACK_GLOBAL
+        + pickle.SHORT_BINUNICODE
+        + bytes([len("echo unreachable")])
+        + b"echo unreachable"
+        + pickle.TUPLE1
+        + pickle.REDUCE
+        + pickle.STOP
+    )
+    with pytest.raises(UnsafeHDF5Attribute):
+        _RestrictedPickleModule.loads(payload)
+
+
+def test_unpickler_refuses_function_from_allowed_tree():
+    """An allowed module tree yields classes only, never its functions."""
+    payload = (
+        pickle.PROTO
+        + b"\x04"
+        + pickle.SHORT_BINUNICODE
+        + bytes([len("pandas._libs.tslibs.offsets")])
+        + b"pandas._libs.tslibs.offsets"
+        + pickle.SHORT_BINUNICODE
+        + bytes([len("to_offset")])
+        + b"to_offset"
+        + pickle.STACK_GLOBAL
+        + pickle.SHORT_BINUNICODE
+        + bytes([len("1D")])
+        + b"1D"
+        + pickle.TUPLE1
+        + pickle.REDUCE
+        + pickle.STOP
+    )
+    with pytest.raises(UnsafeHDF5Attribute):
+        _RestrictedPickleModule.loads(payload)
+
+
+def test_reader_reads_poisoned_store_without_executing_payload(tmp_path, caplog):
+    """The frame still loads through _read_pandas_store; the payload does not run."""
+    path, sentinel, frame = _poisoned_pandas_store(tmp_path)
     reader = hdf5Reader(str(path), logging.getLogger(__name__))
-    with caplog.at_level(logging.WARNING):
-        reader.read()
+    with caplog.at_level(logging.WARNING, logger="aidrin.file_handling.hdf5_pickle_guard"):
+        loaded = reader.read()
+
+    assert loaded is not None, "the malicious attribute must not stop the read"
+    assert list(loaded.columns) == ["value", "label"]
+    assert len(loaded) == len(frame)
+    assert not sentinel.exists()
+    # The read really did meet the payload rather than skipping past it.
+    assert any("Refused to unpickle" in message for message in caplog.messages)
+
+
+def test_reader_installs_guard_in_a_fresh_process(tmp_path):
+    """Nothing but the production entry point may be relied on for the patch.
+
+    The in-process tests all call install() themselves, which would hide a
+    reader that never installs the guard, so this one starts a clean
+    interpreter and goes straight through hdf5Reader.
+    """
+    path, sentinel, _frame = _poisoned_pandas_store(tmp_path)
+    script = textwrap.dedent(
+        """
+        import logging
+        import sys
+
+        from aidrin.file_handling.readers.hdf5_reader import hdf5Reader
+
+        frame = hdf5Reader(sys.argv[1], logging.getLogger("fresh")).read()
+        assert frame is not None and len(frame) == 3, frame
+        """
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", script, str(path)],
+        capture_output=True,
+        text=True,
+        cwd=os.getcwd(),
+        env={**os.environ, "PYTHONPATH": os.getcwd()},
+    )
+    assert result.returncode == 0, result.stderr
     assert not sentinel.exists()
 
 

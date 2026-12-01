@@ -26,34 +26,41 @@ import pandas as pd
 import tables.atom
 import tables.attributeset
 
-# Exact module.name pairs that may be reconstructed.
+# Exact (module, name) pairs that may be reconstructed. Besides value types
+# this holds the few reconstructor functions pickle itself needs.
 _ALLOWED_GLOBALS = frozenset(
     [
-        "builtins.bytearray",
-        "builtins.complex",
-        "builtins.frozenset",
-        "builtins.set",
-        "copyreg._reconstructor",
-        "numpy.dtype",
-        "numpy.ndarray",
-        "numpy.core.multiarray.scalar",
-        "numpy.core.multiarray._reconstruct",
-        "numpy._core.multiarray.scalar",
-        "numpy._core.multiarray._reconstruct",
-        "tables.filters.Filters",
+        ("builtins", "bytearray"),
+        ("builtins", "complex"),
+        ("builtins", "frozenset"),
+        ("builtins", "set"),
+        ("copyreg", "_reconstructor"),
+        ("numpy", "dtype"),
+        ("numpy", "ndarray"),
+        ("numpy.core.multiarray", "scalar"),
+        ("numpy.core.multiarray", "_reconstruct"),
+        ("numpy._core.multiarray", "scalar"),
+        ("numpy._core.multiarray", "_reconstruct"),
+        ("tables.filters", "Filters"),
     ]
 )
 
-# Module trees whose every member is a value constructor: dates, timezones and
-# pandas' date offsets. These hold no callable that touches the filesystem,
-# a subprocess or the interpreter.
-_ALLOWED_MODULES = (
+# Module trees holding dates, timezones and pandas' date offsets. Only classes
+# defined inside these trees may be reconstructed from them; see find_class.
+_ALLOWED_MODULE_TREES = (
     "datetime",
     "dateutil.tz",
     "pandas._libs.tslibs",
     "pytz",
     "zoneinfo",
 )
+
+
+def _in_allowed_tree(module):
+    return any(
+        module == allowed or module.startswith(f"{allowed}.")
+        for allowed in _ALLOWED_MODULE_TREES
+    )
 
 
 logger = logging.getLogger(__name__)
@@ -64,12 +71,31 @@ class UnsafeHDF5Attribute(pickle.UnpicklingError):
 
 
 class _RestrictedUnpickler(pickle.Unpickler):
+    """Reconstructs value types only.
+
+    Three rules, because an allowlist on the module alone is not enough:
+
+    * Under protocol 4 a global's *name* may be a dotted attribute path, which
+      pickle walks: ``find_class("zoneinfo._tzpath", "os.system")`` resolves to
+      the real ``os.system`` through the ``os`` that module imported. A dot in
+      the name is therefore refused outright.
+    * A module tree yields classes only, so a function reachable from one of
+      them (``pandas._libs.tslibs.offsets.to_offset``, an imported
+      ``os.system``) is refused.
+    * The class must also be *defined* in an allowed tree, so a dangerous class
+      re-exported into one cannot be reached either.
+    """
+
     def find_class(self, module, name):
-        if f"{module}.{name}" in _ALLOWED_GLOBALS or any(
-            module == allowed or module.startswith(f"{allowed}.")
-            for allowed in _ALLOWED_MODULES
-        ):
+        if (module, name) in _ALLOWED_GLOBALS:
             return super().find_class(module, name)
+        if "." not in name and _in_allowed_tree(module):
+            # Safe to import: the module itself is inside an allowed tree.
+            found = super().find_class(module, name)
+            if isinstance(found, type) and _in_allowed_tree(
+                getattr(found, "__module__", "")
+            ):
+                return found
         # PyTables swallows unpickling errors on the attribute path and hands
         # back the raw bytes, so without this line a blocked payload would be
         # invisible.
