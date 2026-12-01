@@ -34,6 +34,7 @@ class FakeClient:
         self.objects = objects
         self.containers = set(containers)
         self.reads = []
+        self.block_reads = []
 
     def check_container(self, name):
         if name not in self.containers:
@@ -55,6 +56,16 @@ class FakeClient:
             raise PDCError(f"PDC object '{name}' has a data type PDCpy cannot read: unimplemented type")
         self.reads.append(name)
         return arr
+
+    def read_blocks(self, names, blocks):
+        out = {}
+        for name in names:
+            arr, dtype = self._lookup(name)
+            if dtype is None:
+                raise PDCError(f"PDC object '{name}' has a data type PDCpy cannot read: unimplemented type")
+            self.block_reads.append((name, tuple(blocks)))
+            out[name] = np.concatenate([arr[start:stop] for start, stop in blocks])
+        return out
 
 
 def _write_descriptor(spec, directory=None) -> str:
@@ -88,7 +99,7 @@ class TestLoadDescriptor(unittest.TestCase):
 
     def test_minimal(self):
         spec = load_descriptor(self._path({"objects": ["a", "b"]}))
-        self.assertEqual(spec, {"objects": ["a", "b"], "container": None, "pdc_tmpdir": None})
+        self.assertEqual(spec, {"objects": ["a", "b"], "container": None, "pdc_tmpdir": None, "sample": None})
 
     def test_relative_tmpdir_resolves_against_descriptor(self):
         path = self._path({"objects": ["a"], "pdc_tmpdir": "pdc_tmp"})
@@ -235,6 +246,374 @@ class TestReadFileIntegration(unittest.TestCase):
         prefix = os.path.basename(self.path) + "."
         sidecars = [f for f in os.listdir(os.path.dirname(self.path)) if f.startswith(prefix)]
         self.assertEqual(sidecars, [])
+
+
+class TestProjectObjects(unittest.TestCase):
+    def setUp(self):
+        self.path = _write_descriptor({"objects": ["age", "income", "score"]})
+        self.addCleanup(os.remove, self.path)
+
+    def test_returns_named_objects_in_descriptor_order(self):
+        self.assertEqual(pdc_reader.project_objects(self.path, ["score", "age", "age"]), ["age", "score"])
+
+    def test_no_projection_when_a_column_is_not_an_object(self):
+        self.assertIsNone(pdc_reader.project_objects(self.path, ["age", "grid_0"]))
+
+    def test_no_projection_without_columns(self):
+        self.assertIsNone(pdc_reader.project_objects(self.path, []))
+        self.assertIsNone(pdc_reader.project_objects(self.path, None))
+
+    def test_no_projection_for_unreadable_descriptor(self):
+        bad = _write_descriptor("not json")
+        self.addCleanup(os.remove, bad)
+        self.assertIsNone(pdc_reader.project_objects(bad, ["age"]))
+        self.assertIsNone(pdc_reader.project_objects(bad + ".missing", ["age"]))
+
+
+class TestReadSession(unittest.TestCase):
+    def setUp(self):
+        self.client = FakeClient(_objects())
+        patcher = mock.patch.object(pdc_reader.PDCClient, "get", return_value=self.client)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        env = mock.patch.dict(os.environ)
+        env.start()
+        self.addCleanup(env.stop)
+        os.environ.pop("AIDRIN_FRAME_CACHE", None)
+        self.path = _write_descriptor({"objects": ["age", "income"]})
+        self.addCleanup(os.remove, self.path)
+        self.info = (self.path, "data.pdc", ".pdc")
+
+    def test_without_session_every_read_hits_the_server(self):
+        read_file(self.info)
+        read_file(self.info)
+        self.assertEqual(self.client.reads, ["age", "income", "age", "income"])
+
+    def test_session_reads_each_object_once(self):
+        with pdc_reader.pdc_read_session():
+            read_file(self.info)
+            read_file((self.path, "data.pdc", ".pdc", ["income"]))
+            df = read_file(self.info)
+        self.assertEqual(self.client.reads, ["age", "income"])
+        self.assertEqual(list(df.columns), ["age", "income"])
+
+    def test_nested_session_shares_the_outer_cache(self):
+        with pdc_reader.pdc_read_session():
+            read_file(self.info)
+            with pdc_reader.pdc_read_session():
+                read_file(self.info)
+        self.assertEqual(self.client.reads, ["age", "income"])
+
+    def test_cache_is_dropped_when_the_session_ends(self):
+        with pdc_reader.pdc_read_session():
+            read_file(self.info)
+        read_file(self.info)
+        self.assertEqual(self.client.reads, ["age", "income", "age", "income"])
+
+    def test_frame_cache_switch_turns_it_off(self):
+        os.environ["AIDRIN_FRAME_CACHE"] = "0"
+        with pdc_reader.pdc_read_session():
+            read_file(self.info)
+            read_file(self.info)
+        self.assertEqual(len(self.client.reads), 4)
+
+    def test_editing_a_frame_does_not_change_the_next_read(self):
+        for objects in (["age", "income"], ["grid"]):
+            with self.subTest(objects=objects):
+                path = _write_descriptor({"objects": objects})
+                self.addCleanup(os.remove, path)
+                info = (path, "data.pdc", ".pdc")
+                with pdc_reader.pdc_read_session():
+                    first = read_file(info)
+                    expected = first.copy()
+                    first.iloc[0, 0] = -1
+                    pd.testing.assert_frame_equal(read_file(info), expected)
+
+
+class TestHeadlessProjection(unittest.TestCase):
+    """run_metric/run_data_quality read only the PDC objects a metric needs, once per run."""
+
+    def setUp(self):
+        from aidrin.headless import api
+
+        self.api = api
+        self.client = FakeClient(_objects())
+        patcher = mock.patch.object(pdc_reader.PDCClient, "get", return_value=self.client)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.path = _write_descriptor({"objects": ["age", "income", "score"]})
+        self.addCleanup(os.remove, self.path)
+
+    def _projection(self, metric, file_type=None, **kwargs):
+        return self.api._pdc_projection(metric, self.path, file_type, kwargs)
+
+    def test_run_metric_reads_only_the_named_objects(self):
+        result = self.api.run_metric("class-imbalance", self.path, target_column="score", save_images=False)
+        self.assertNotIn("Error", result)
+        self.assertEqual(self.client.reads, ["score"])
+
+    def test_data_quality_reads_each_object_once(self):
+        result = self.api.run_data_quality(self.path)
+        self.assertEqual(set(result), {"completeness", "duplicity", "outliers"})
+        self.assertEqual(sorted(self.client.reads), ["age", "income", "score"])
+
+    def test_projection_pools_argument_groups(self):
+        self.assertEqual(self._projection("l_diversity", quasi_identifiers="score,age", sensitive_column="income"),
+                         ["age", "income", "score"])
+        self.assertEqual(self._projection("feature_relevance", target_column="age", num_columns=["score"]), ["age", "score"])
+        self.assertEqual(self._projection("statistical_rates", target_column="age", sensitive_column="score"), ["age", "score"])
+
+    def test_no_projection_when_it_could_change_the_result(self):
+        cases = {
+            "whole-table metric": ("completeness", {}),
+            "differential privacy drops rows on any null": ("differential_privacy", {"columns": ["age"], "epsilon": 1}),
+            "null_count_trend with no targets covers every column": ("null_count_trend", {"batch_column": "age"}),
+            "a column that is not an object": ("class_imbalance", {"target_column": "nope"}),
+            "explicit selected_keys win": ("class_imbalance", {"target_column": "age", "selected_keys": ["income"]}),
+            "a custom loader decides what is read": ("class_imbalance", {"target_column": "age", "loader": "x.py:load"}),
+        }
+        for label, (metric, kwargs) in cases.items():
+            with self.subTest(label):
+                self.assertIsNone(self._projection(metric, **kwargs))
+
+    def test_no_projection_for_other_formats(self):
+        self.assertIsNone(self.api._pdc_projection("class_imbalance", "data.csv", None, {"target_column": "age"}))
+        self.assertIsNone(self._projection("class_imbalance", file_type="csv", target_column="age"))
+
+
+class TestSampleDescriptor(unittest.TestCase):
+    def _load(self, sample):
+        path = _write_descriptor({"objects": ["a"], "sample": sample})
+        self.addCleanup(os.remove, path)
+        return load_descriptor(path)["sample"]
+
+    def test_defaults(self):
+        self.assertEqual(self._load({"rows": 100}), {"rows": 100, "blocks": pdc_reader.DEFAULT_SAMPLE_BLOCKS, "seed": 0})
+        self.assertEqual(self._load({"rows": 100, "blocks": 4, "seed": 7}), {"rows": 100, "blocks": 4, "seed": 7})
+
+    def test_rejects_bad_samples(self):
+        bad = [100, [], {}, {"rows": 0}, {"rows": True}, {"rows": "100"}, {"rows": 1.5},
+               {"rows": 10, "blocks": 0}, {"rows": 10, "seed": -1}, {"rows": 10, "fraction": 0.1}]
+        for sample in bad:
+            with self.subTest(sample=sample):
+                with self.assertRaises(PDCError):
+                    self._load(sample)
+
+
+class TestPlanBlocks(unittest.TestCase):
+    def test_no_plan_when_the_sample_covers_every_row(self):
+        self.assertIsNone(pdc_reader.plan_blocks(100, 100, 8, 0))
+        self.assertIsNone(pdc_reader.plan_blocks(100, 500, 8, 0))
+
+    def test_blocks_are_disjoint_ordered_and_one_per_stratum(self):
+        for total, rows, blocks in ((1_000_000, 10_000, 64), (1000, 999, 7), (10, 3, 64), (5, 4, 3)):
+            with self.subTest(total=total, rows=rows, blocks=blocks):
+                plan = pdc_reader.plan_blocks(total, rows, blocks, seed=1)
+                self.assertEqual(len(plan), min(blocks, rows))
+                edges = np.linspace(0, total, len(plan) + 1).astype(int)
+                for (start, stop), lo, hi in zip(plan, edges[:-1], edges[1:]):
+                    self.assertTrue(lo <= start < stop <= hi, (start, stop, lo, hi))
+                read = sum(stop - start for start, stop in plan)
+                self.assertLessEqual(read, rows)
+                if total >= 2 * rows:
+                    self.assertEqual(read, rows)
+
+    def test_seeded(self):
+        plan = pdc_reader.plan_blocks(10**6, 5000, 16, seed=3)
+        self.assertEqual(plan, pdc_reader.plan_blocks(10**6, 5000, 16, seed=3))
+        self.assertNotEqual(plan, pdc_reader.plan_blocks(10**6, 5000, 16, seed=4))
+
+
+def _big_objects(n=10_000):
+    age = np.arange(n, dtype=np.int64)
+    return {"age": age, "income": age * 10.0, "grid": np.arange(n * 2, dtype=float).reshape(n, 2), "flags": (age, None)}
+
+
+class TestSampledReads(unittest.TestCase):
+    def setUp(self):
+        self.client = FakeClient(_big_objects())
+        patcher = mock.patch.object(pdc_reader.PDCClient, "get", return_value=self.client)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        env = mock.patch.dict(os.environ)
+        env.start()
+        self.addCleanup(env.stop)
+        os.environ.pop("AIDRIN_FRAME_CACHE", None)
+
+    def _info(self, objects=("age", "income"), **sample):
+        path = _write_descriptor({"objects": list(objects), "sample": {"rows": 500, "blocks": 10, **sample}})
+        self.addCleanup(os.remove, path)
+        return (path, "data.pdc", ".pdc")
+
+    def test_refused_unless_the_caller_allows_sampling(self):
+        with self.assertRaisesRegex(PDCError, "samples rows"):
+            read_file(self._info())
+        self.assertEqual((self.client.reads, self.client.block_reads), ([], []))
+
+    def test_reads_the_planned_rows_aligned_across_objects(self):
+        info = self._info()
+        with pdc_reader.allow_sampling() as records:
+            df = read_file(info)
+        plan = pdc_reader.plan_blocks(10_000, 500, 10, 0)
+        expected = np.concatenate([np.arange(a, b) for a, b in plan])
+        np.testing.assert_array_equal(df["age"], expected)
+        np.testing.assert_array_equal(df["income"], expected * 10.0)  # rows line up across objects
+        self.assertEqual(self.client.reads, [])  # no full read
+        self.assertEqual(records, [{"descriptor": info[0], "objects": ["age", "income"], "total_rows": 10_000,
+                                    "rows_read": 500, "blocks": 10, "seed": 0}])
+
+    def test_2d_object_keeps_whole_rows(self):
+        with pdc_reader.allow_sampling():
+            df = read_file(self._info(objects=["grid"]))
+        self.assertEqual(df.shape, (500, 2))
+        np.testing.assert_array_equal(df["grid_1"], df["grid_0"] + 1)
+
+    def test_sample_larger_than_the_data_reads_everything(self):
+        with pdc_reader.allow_sampling() as records:
+            df = read_file(self._info(rows=50_000))
+        self.assertEqual(len(df), 10_000)
+        self.assertEqual(self.client.reads, ["age", "income"])
+        self.assertEqual((records[0]["rows_read"], records[0]["blocks"]), (10_000, 0))
+
+    def test_session_fetches_each_sampled_object_once(self):
+        info = self._info()
+        with pdc_reader.pdc_read_session(), pdc_reader.allow_sampling():
+            first = read_file(info)
+            again = read_file((info[0], "data.pdc", ".pdc", ["income"]))
+        self.assertEqual([name for name, _ in self.client.block_reads], ["age", "income"])
+        pd.testing.assert_series_equal(first["income"], again["income"])
+
+    def test_unreadable_type_fails_before_reading(self):
+        with pdc_reader.allow_sampling():
+            with self.assertRaisesRegex(PDCError, "cannot read"):
+                read_file(self._info(objects=["flags"]))
+
+
+class TestHeadlessSampling(unittest.TestCase):
+    def setUp(self):
+        from aidrin.headless import api
+
+        self.api = api
+        rng = np.random.default_rng(0)
+        n = 20_000
+        self.client = FakeClient({
+            "age": rng.integers(18, 90, n).astype(float),
+            "income": rng.normal(5e4, 1e4, n),
+            "sex": rng.integers(0, 2, n),
+        })
+        patcher = mock.patch.object(pdc_reader.PDCClient, "get", return_value=self.client)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.path = _write_descriptor({"objects": ["age", "income", "sex"], "sample": {"rows": 2000, "blocks": 20}})
+        self.addCleanup(os.remove, self.path)
+
+    def test_safe_metric_runs_on_the_sample_and_says_so(self):
+        result = self.api.run_metric("completeness", self.path, save_images=False)
+        self.assertEqual(result["Overall Completeness"], 1.0)
+        self.assertEqual({k: result["PDC sample"][k] for k in ("rows_read", "total_rows", "blocks", "seed")},
+                         {"rows_read": 2000, "total_rows": 20_000, "blocks": 20, "seed": 0})
+        self.assertEqual(self.client.reads, [])
+
+    def test_sampling_combines_with_projection(self):
+        result = self.api.run_metric("class-imbalance", self.path, target_column="sex", save_images=False)
+        self.assertNotIn("Error", result)
+        self.assertEqual([name for name, _ in self.client.block_reads], ["sex"])
+
+    def test_unsafe_metric_is_refused_without_reading(self):
+        for metric, kwargs in (("k_anonymity", {"quasi_identifiers": ["age"]}), ("duplicity", {}),
+                               ("differential_privacy", {"columns": ["age"], "epsilon": 1.0})):
+            with self.subTest(metric=metric):
+                result = self.api.run_metric(metric, self.path, save_images=False, **kwargs)
+                self.assertEqual(result["ErrorType"], "Sampling")
+                self.assertIn("needs every row", result["Error"])
+        self.assertEqual((self.client.reads, self.client.block_reads), ([], []))
+
+    def test_data_quality_samples_what_it_can(self):
+        result = self.api.run_data_quality(self.path)
+        self.assertEqual(result["duplicity"]["ErrorType"], "Sampling")
+        for metric in ("completeness", "outliers"):
+            self.assertEqual(result[metric]["PDC sample"]["rows_read"], 2000)
+        self.assertEqual(sorted(name for name, _ in self.client.block_reads), ["age", "income", "sex"])
+
+    def test_readiness_report_refuses_a_sampled_descriptor(self):
+        report = self.api.run_readiness_report(self.path)
+        errors = [v["error"] for v in report.values() if isinstance(v, dict) and "error" in v]
+        self.assertTrue(errors)
+        self.assertTrue(all("samples rows" in e for e in errors), errors)
+        self.assertEqual(self.client.block_reads, [])
+
+    def test_cli_summaries_say_the_figures_are_sampled(self):
+        import contextlib
+        import io
+
+        from aidrin.headless import cli
+
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            cli._summarize_data_quality(self.api.run_data_quality(self.path))
+            cli._summarize_metric("skewness", self.api.run_metric("skewness", self.path, save_images=False))
+        text = buf.getvalue()
+        self.assertIn("Duplicity:     N/A (needs every row; the PDC descriptor samples rows)", text)
+        self.assertEqual(text.count("Sampled:       2,000 of 20,000 rows (20 blocks, seed 0); figures are estimates."), 2)
+        self.assertNotIn("PDC sample:", text)
+
+    def test_sample_safe_set_names_real_metrics(self):
+        # A typo here would silently refuse a metric meant to be allowed.
+        self.assertLessEqual(self.api._PDC_SAMPLE_SAFE, set(self.api.METRIC_REGISTRY))
+
+
+class TestClientReadBlocks(unittest.TestCase):
+    """PDCClient.read_blocks against a fake PDCpy that logs when transfers start and finish."""
+
+    def setUp(self):
+        self.events = []
+        self.fake = _fake_pdcpy(ready=True)
+        self.fake.region = _SliceFactory()
+        self.arrays = {"a": np.arange(100), "b": np.arange(100) * 2.0}
+        self.fail_on = None
+        test = self
+
+        class Request:
+            def __init__(self, name, sl):
+                self.name, self.sl, self.waits = name, sl, 0
+                test.events.append(("start", name, sl.start))
+
+            def wait(self):
+                self.waits += 1
+                test.events.append(("wait", self.name, self.sl.start))
+                if (self.name, self.sl.start) == test.fail_on:
+                    raise test.fake.PDCError("transfer failed")
+                return test.arrays[self.name][self.sl]
+
+        class Obj:
+            def __init__(self, name):
+                self.name = name
+                self.type = types.SimpleNamespace(as_numpy_type=lambda: test.arrays[name].dtype)
+
+            def get_data(self, region=None):
+                return Request(self.name, region)
+
+        self.fake.Object = types.SimpleNamespace(get=Obj)
+        self.client = pdc_reader.PDCClient(self.fake, "/srv/pdc")
+
+    def test_starts_every_transfer_before_waiting(self):
+        out = self.client.read_blocks(["a", "b"], [(0, 3), (50, 52)])
+        np.testing.assert_array_equal(out["a"], [0, 1, 2, 50, 51])
+        np.testing.assert_array_equal(out["b"], [0.0, 2.0, 4.0, 100.0, 102.0])
+        kinds = [kind for kind, _, _ in self.events]
+        self.assertEqual(kinds, ["start"] * 4 + ["wait"] * 4)
+
+    def test_failure_waits_out_started_transfers(self):
+        self.fail_on = ("a", 0)
+        with self.assertRaisesRegex(PDCError, "Reading sampled rows of PDC objects a, b failed"):
+            self.client.read_blocks(["a", "b"], [(0, 3), (50, 52)])
+        waited = {(name, start) for kind, name, start in self.events if kind == "wait"}
+        self.assertEqual(waited, {("a", 0), ("a", 50), ("b", 0), ("b", 50)})
+
+
+class _SliceFactory:
+    def __getitem__(self, sl):
+        return sl
 
 
 def _fake_pdcpy(ready=False):

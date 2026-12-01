@@ -28,10 +28,26 @@ Objects map to DataFrame columns with the same rules as the Zarr reader: one
 object of up to 2 dimensions, or several 1D objects of equal length. Objects of
 3 or more dimensions are refused rather than flattened. ``selected_keys`` picks
 which of the descriptor's objects to read.
+
+Two things keep large PDC datasets from being pulled more often than needed:
+
+- ``project_objects()`` maps the columns a metric reads to the objects that
+  hold them, so the headless API reads only those (see ``run_metric``).
+- Inside ``pdc_read_session()``, each object is fetched from the server at most
+  once, however many metrics read it. Outside a session nothing is kept, so a
+  long-lived process never serves data the server has since changed.
+
+An optional ``"sample": {"rows": N, "blocks": B, "seed": S}`` reads about N
+rows as B contiguous blocks spread across the objects (see ``plan_blocks``)
+instead of every row. Only callers inside ``allow_sampling()`` get sampled
+data; everything else refuses such a descriptor, because metrics such as
+k-anonymity or duplicity give wrong answers on a sample.
 """
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import ctypes
 import json
 import logging
@@ -39,7 +55,7 @@ import os
 import re
 import socket
 import threading
-from typing import Any
+from typing import Any, Iterator
 
 import numpy as np
 import pandas as pd
@@ -106,7 +122,117 @@ def load_descriptor(path: str) -> dict[str, Any]:
             tmpdir = os.path.join(os.path.dirname(os.path.abspath(path)), tmpdir)
         tmpdir = os.path.normpath(tmpdir)
 
-    return {"objects": list(objects), "container": container, "pdc_tmpdir": tmpdir}
+    return {"objects": list(objects), "container": container, "pdc_tmpdir": tmpdir, "sample": _load_sample(path, spec)}
+
+
+DEFAULT_SAMPLE_BLOCKS = 64
+
+
+def _load_sample(path: str, spec: dict) -> dict[str, int] | None:
+    """Validate the optional ``"sample": {"rows", "blocks", "seed"}`` entry."""
+    sample = spec.get("sample")
+    if sample is None:
+        return None
+    where = f"PDC descriptor '{path}': \"sample\""
+    if not isinstance(sample, dict):
+        raise PDCError(f"{where} must be an object with \"rows\" and optional \"blocks\" and \"seed\".")
+    unknown = sorted(set(sample) - {"rows", "blocks", "seed"})
+    if unknown:
+        raise PDCError(f"{where} has unknown keys: {', '.join(unknown)}.")
+    out = {"rows": sample.get("rows"), "blocks": sample.get("blocks", DEFAULT_SAMPLE_BLOCKS), "seed": sample.get("seed", 0)}
+    for key, minimum in (("rows", 1), ("blocks", 1), ("seed", 0)):
+        value = out[key]
+        # bool is an int subclass; true/false is never a row count.
+        if not isinstance(value, int) or isinstance(value, bool) or value < minimum:
+            raise PDCError(f"{where}: \"{key}\" must be an integer of at least {minimum}.")
+    return out
+
+
+def plan_blocks(total_rows: int, rows: int, blocks: int, seed: int) -> list[tuple[int, int]] | None:
+    """Pick the row ranges a sample reads, or None when it would cover every row.
+
+    PDC regions are contiguous (no step), so a sample is ``blocks`` contiguous
+    runs rather than scattered rows, each costing one transfer. The rows are
+    split into ``blocks`` equal strata and one run is placed at a random offset
+    inside each, so the sample spans the whole object even when the data is
+    sorted. The same ``seed`` and sizes always give the same ranges, so every
+    object and every metric in a run sees the same rows.
+    """
+    if rows >= total_rows:
+        return None
+    blocks = min(blocks, rows)
+    rng = np.random.default_rng(seed)
+    edges = np.linspace(0, total_rows, blocks + 1).astype(np.int64)
+    base, extra = divmod(rows, blocks)
+    ranges = []
+    for i in range(blocks):
+        lo, hi = int(edges[i]), int(edges[i + 1])
+        size = min(base + (1 if i < extra else 0), hi - lo)
+        start = lo + int(rng.integers(0, hi - lo - size + 1))
+        ranges.append((start, start + size))
+    return ranges
+
+
+def project_objects(path: str, columns) -> list[str] | None:
+    """Return the descriptor's objects holding ``columns``, in descriptor order.
+
+    Returns None when projection does not apply, so the caller reads every
+    object as before: the descriptor is unreadable, ``columns`` is empty, or a
+    column is not an object of its own (e.g. a ``grid_0`` column of a 2D
+    object, or a misspelt name, which the metric then reports as missing).
+    """
+    try:
+        objects = load_descriptor(path)["objects"]
+    except (OSError, PDCError):
+        return None
+    wanted = {str(c) for c in columns or ()}
+    if not wanted or not wanted <= set(objects):
+        return None
+    return [name for name in objects if name in wanted]
+
+
+# Per-session cache: client -> {("describe" | "read", object name): value}.
+_session_cache: contextvars.ContextVar[dict | None] = contextvars.ContextVar("aidrin_pdc_session_cache", default=None)
+
+
+@contextlib.contextmanager
+def pdc_read_session() -> Iterator[None]:
+    """Fetch each PDC object from the server at most once within this block.
+
+    Re-entrant: a nested session shares the outer one's cache, so a batch run
+    and each metric inside it read through one cache. Set
+    ``AIDRIN_FRAME_CACHE=0`` to turn it off along with AIDRIN's on-disk frame
+    cache. Cached arrays are read-only and the cache is dropped on exit.
+    """
+    if _session_cache.get() is not None or os.environ.get("AIDRIN_FRAME_CACHE", "1") == "0":
+        yield
+        return
+    token = _session_cache.set({})
+    try:
+        yield
+    finally:
+        _session_cache.reset(token)
+
+
+# Set by allow_sampling(): the list each sampled read is recorded in.
+_sample_log: contextvars.ContextVar[list | None] = contextvars.ContextVar("aidrin_pdc_sample_log", default=None)
+
+
+@contextlib.contextmanager
+def allow_sampling() -> Iterator[list[dict[str, Any]]]:
+    """Let reads in this block honour a descriptor's ``"sample"``, and record them.
+
+    Outside this block a descriptor with ``"sample"`` is refused rather than
+    read in full or sampled silently: a sample is only valid for metrics that
+    estimate proportions, so callers opt in per metric (see ``run_metric``).
+    Yields a list that gets one entry per sampled read.
+    """
+    records: list[dict[str, Any]] = []
+    token = _sample_log.set(records)
+    try:
+        yield records
+    finally:
+        _sample_log.reset(token)
 
 
 def resolve_tmpdir(tmpdir: str | None) -> tuple[str, str]:
@@ -284,6 +410,37 @@ class PDCClient:
         except self._pdc.PDCError as exc:
             raise PDCError(f"Reading PDC object '{name}' failed: {exc}") from exc
 
+    def read_blocks(self, names: list[str], blocks: list[tuple[int, int]]) -> dict[str, np.ndarray]:
+        """Read row ranges ``[start, stop)`` of each object, joined in order.
+
+        Every transfer is started before any is waited on (PDCpy starts a
+        transfer when ``get_data`` creates it), so the reads overlap instead of
+        each waiting out a full round trip. A range covers whole rows of a 2D
+        object, since PDCpy fills omitted dimensions with the full extent.
+        """
+        objects = {}
+        for name in names:
+            obj = self._object(name)
+            try:
+                obj.type.as_numpy_type()
+            except (self._pdc.PDCError, ValueError) as exc:
+                raise PDCError(f"PDC object '{name}' has a data type PDCpy cannot read: {exc}") from exc
+            objects[name] = obj
+
+        requests: dict[str, list] = {name: [] for name in names}
+        try:
+            for name, obj in objects.items():
+                for start, stop in blocks:
+                    requests[name].append(obj.get_data(self._pdc.region[start:stop]))
+            return {name: np.concatenate([np.asarray(r.wait()) for r in reqs]) for name, reqs in requests.items()}
+        except self._pdc.PDCError as exc:
+            # Let transfers already started finish before their buffers go away.
+            for reqs in requests.values():
+                for r in reqs:
+                    with contextlib.suppress(Exception):
+                        r.wait()
+            raise PDCError(f"Reading sampled rows of PDC objects {', '.join(names)} failed: {exc}") from exc
+
 
 class pdcReader(StructuredFileReader):
     """Read objects from a running PDC server, named by a ``.pdc`` descriptor."""
@@ -307,11 +464,32 @@ class pdcReader(StructuredFileReader):
                 self._client.check_container(spec["container"])
         return self._client
 
-    def _list_datasets(self) -> list[DatasetEntry]:
+    def _cached(self, kind: str, name: str, fetch):
+        """Return ``fetch(name)``, reusing the result within a ``pdc_read_session()``."""
+        session = _session_cache.get()
+        if session is None:
+            return fetch(name)
+        per_client = session.setdefault(self._client, {})
+        key = (kind, name)
+        if key not in per_client:
+            value = fetch(name)
+            if isinstance(value, np.ndarray):
+                value.flags.writeable = False
+            per_client[key] = value
+        return per_client[key]
+
+    def _describe(self, name: str):
         client = self._connect()
+        return self._cached("describe", name, client.describe)
+
+    def _read_object(self, name: str) -> np.ndarray:
+        client = self._connect()
+        return self._cached("read", name, client.read)
+
+    def _list_datasets(self) -> list[DatasetEntry]:
         datasets: list[DatasetEntry] = []
         for name in self._descriptor()["objects"]:
-            shape, dtype = client.describe(name)
+            shape, dtype = self._describe(name)
             datasets.append(
                 {
                     "path": name,
@@ -367,8 +545,7 @@ class pdcReader(StructuredFileReader):
         return keys or objects
 
     def _frame(self, names: list[str]) -> pd.DataFrame | None:
-        client = self._connect()
-        shapes = {name: client.describe(name)[0] for name in names}
+        shapes = {name: self._describe(name)[0] for name in names}
         entries = [{"ndim": len(s), "shape": s} for s in shapes.values()]
         if not self._can_auto_read(entries):
             self.logger.warning(
@@ -379,12 +556,58 @@ class pdcReader(StructuredFileReader):
             )
             return None
 
+        arrays = self._read_arrays(names, total_rows=shapes[names[0]][0])
+        # copy=True: metrics may edit the frame in place, and the arrays may be
+        # the read-only ones a pdc_read_session() keeps for later metrics.
         if len(names) == 1 and len(shapes[names[0]]) == 2:
-            data = client.read(names[0])
-            df = pd.DataFrame(data, columns=[f"{names[0]}_{i}" for i in range(data.shape[1])])
+            data = arrays[names[0]]
+            df = pd.DataFrame(data, columns=[f"{names[0]}_{i}" for i in range(data.shape[1])], copy=True)
         else:
-            df = pd.DataFrame({name: client.read(name) for name in names})
+            df = pd.DataFrame(arrays, copy=True)
         return df if not df.empty else None
+
+    def _read_arrays(self, names: list[str], total_rows: int) -> dict[str, np.ndarray]:
+        """Read ``names`` whole, or the descriptor's sample of their rows."""
+        sample = self._descriptor()["sample"]
+        if sample is None:
+            return {name: self._read_object(name) for name in names}
+
+        records = _sample_log.get()
+        if records is None:
+            raise PDCError(
+                f"PDC descriptor '{self.file_path}' samples rows (\"sample\"), and this command needs every "
+                "row. Sampled reads are only used for metrics that can be estimated from a sample, run with "
+                "`aidrin run`, `aidrin batch` or `aidrin data-quality`. Use a descriptor without \"sample\" here."
+            )
+        blocks = plan_blocks(total_rows, sample["rows"], sample["blocks"], sample["seed"])
+        if blocks is None:
+            arrays = {name: self._read_object(name) for name in names}
+        else:
+            arrays = self._read_sampled(names, blocks)
+        records.append(
+            {
+                "descriptor": self.file_path,
+                "objects": list(names),
+                "total_rows": int(total_rows),
+                "rows_read": int(total_rows) if blocks is None else sum(stop - start for start, stop in blocks),
+                "blocks": 0 if blocks is None else len(blocks),
+                "seed": sample["seed"],
+            }
+        )
+        return arrays
+
+    def _read_sampled(self, names: list[str], blocks: list[tuple[int, int]]) -> dict[str, np.ndarray]:
+        """Read the sampled rows, fetching only objects this session has not sampled yet."""
+        client = self._connect()
+        key = ("sample", tuple(blocks))
+        session = _session_cache.get()
+        per_client = session.setdefault(self._client, {}) if session is not None else {}
+        missing = [name for name in names if (key, name) not in per_client]
+        if missing:
+            for name, arr in client.read_blocks(missing, blocks).items():
+                arr.flags.writeable = False
+                per_client[(key, name)] = arr
+        return {name: per_client[(key, name)] for name in names}
 
     def read(self):
         names = self._selected_objects()

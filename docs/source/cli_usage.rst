@@ -92,6 +92,50 @@ them back through the ``adult.pdc`` descriptor next to the script:
    python examples/sample_data/pdc/load_adult.py
    aidrin data-quality examples/sample_data/pdc/adult.pdc
 
+AIDRIN keeps PDC reads to what a run needs:
+
+- Metrics whose arguments name their columns (for example ``class-imbalance``, ``k-anonymity`` or
+  ``correlations``) read only those objects, as long as each named column is an object in the
+  descriptor and you have not passed ``--selected-keys``. Metrics that look at the whole table
+  (``completeness``, ``duplicity``, ``outliers`` and similar), and ``differential-privacy``, read
+  every object. Pass ``-v`` to see which objects a metric reads.
+- Within one command, each object is fetched from the server at most once, however many metrics
+  use it. ``data-quality``, ``batch`` and ``readiness-report`` benefit most. Nothing is kept
+  between commands. Set ``AIDRIN_FRAME_CACHE=0`` to turn this off.
+
+.. code-block:: bash
+
+   aidrin run class-imbalance /path/to/census.pdc income -v   # reads only the "income" object
+
+For objects too large to read whole, add ``"sample"`` to the descriptor to estimate metrics from
+part of the rows:
+
+.. code-block:: json
+
+   {
+       "objects": ["age", "income", "score"],
+       "sample": {"rows": 1000000, "blocks": 64, "seed": 0}
+   }
+
+AIDRIN then reads about ``rows`` rows as ``blocks`` contiguous runs: the rows are split into
+``blocks`` equal parts and one run is read from a random place in each, so the sample covers the
+whole dataset even when it is sorted. ``blocks`` defaults to 64 and ``seed`` to 0; the same seed
+always reads the same rows. More, smaller blocks give a more even sample at the cost of more
+transfers. If ``rows`` is at least the object's length, everything is read.
+
+Only metrics that can be estimated from a sample run on a sampled descriptor: ``completeness``,
+``outliers``, ``skewness``, ``kurtosis``, ``max-pairwise-correlation``, ``feature-coverage-ratio``,
+``row-level-completeness``, ``correlations``, ``feature-relevance``, ``class-imbalance``,
+``statistical-rates`` and ``representation-rate``. Their results gain a ``PDC sample`` entry
+with the rows read and the total. Every other metric, including k-anonymity and the other
+privacy metrics, duplicity, HIPAA and differential privacy, returns an error with
+``"ErrorType": "Sampling"`` instead of a wrong answer, and ``readiness-report`` reports an error
+for each section. A class rarer than the sample can resolve may be missed by ``class-imbalance``.
+
+.. code-block:: bash
+
+   aidrin data-quality /path/to/census_sampled.pdc   # completeness and outliers sampled; duplicity refused
+
 PDC's own log output goes to stderr, limited to warnings and errors; set ``PDC_DEBUG=1`` to see
 its full INFO logging as well.
 

@@ -203,6 +203,8 @@ def _summarize_data_quality(result: dict) -> None:
     dup = result.get("duplicity", {})
     dup_scores = dup.get("Duplicity scores", {})
     dup_ratio = dup_scores.get("Overall duplicity of the dataset", "N/A")
+    if dup.get("ErrorType") == "Sampling":
+        dup_ratio = "N/A (needs every row; the PDC descriptor samples rows)"
 
     # Outliers
     out = result.get("outliers", {})
@@ -221,6 +223,21 @@ def _summarize_data_quality(result: dict) -> None:
     print(f"Completeness:  {_fmt(overall_comp)}  (min: {_fmt(min_comp)}, incomplete: {incomplete}/{n_features})")
     print(f"Duplicity:     {_fmt(dup_ratio)}")
     print(f"Outliers:      {_fmt(overall_outlier)}  (max: {_fmt(max_outlier)}, >5%: {high_outlier}/{n_features})")
+    note = _sample_note(comp, out)
+    if note:
+        print(note)
+
+
+def _sample_note(*results) -> Optional[str]:
+    """One line saying the figures come from a sampled PDC read, if any result does."""
+    for result in results:
+        info = result.get("PDC sample") if isinstance(result, dict) else None
+        if info:
+            return (
+                f"Sampled:       {info['rows_read']:,} of {info['total_rows']:,} rows "
+                f"({info['blocks']} blocks, seed {info['seed']}); figures are estimates."
+            )
+    return None
 
 
 def _fmt(v) -> str:
@@ -282,7 +299,7 @@ def _summarize_metric(metric_name: str, result: dict) -> None:
     else:
         # Generic: print top-level keys with scalar values, count dict/list values
         for k, v in result.items():
-            if "visualization" in k.lower():
+            if "visualization" in k.lower() or k == "PDC sample":
                 continue
             if isinstance(v, dict):
                 print(f"{k}: ({len(v)} entries)")
@@ -290,6 +307,9 @@ def _summarize_metric(metric_name: str, result: dict) -> None:
                 print(f"{k}: [{len(v)} items]")
             else:
                 print(f"{k}: {_fmt(v)}")
+    note = _sample_note(result)
+    if note:
+        print(note)
 
 
 def _print_fair_summary(result: dict, metadata_path: str) -> None:

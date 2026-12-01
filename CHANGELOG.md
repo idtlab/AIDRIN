@@ -16,6 +16,17 @@ All notable changes to AIDRIN are documented here. This project loosely follows
   library only. `examples/sample_data/pdc/` loads the adult sample into a PDC
   server, and `tests/unit/test_pdc_live.py` runs against a real server when one
   is available. See the PDC section of the CLI usage docs.
+- **Fewer PDC reads.** Metrics whose arguments name their columns read only
+  those PDC objects, and within one run (`data-quality`, `batch`,
+  `readiness-report`) each object is fetched from the server once. A
+  readiness report on a PDC descriptor now fetches each object once instead
+  of eight times. `AIDRIN_FRAME_CACHE=0` turns the shared read off.
+- **Sampled PDC reads.** A `"sample": {"rows", "blocks", "seed"}` entry in a
+  `.pdc` descriptor reads about `rows` rows as `blocks` contiguous runs spread
+  across the data, with every transfer started before any is awaited. Only
+  metrics that estimate proportions or distributions accept it, and their
+  results gain a `PDC sample` entry; the rest, including k-anonymity,
+  duplicity and HIPAA, return a `Sampling` error instead of a wrong answer.
 
 ## [2026.11.1] - 2026-11-13
 

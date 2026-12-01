@@ -36,7 +36,7 @@ except ImportError as exc:
     pytest.skip(f"PDCpy is not importable: {exc}", allow_module_level=True)
 
 from aidrin.file_handling.file_parser import ReaderReturnedNone, read_file  # noqa: E402
-from aidrin.file_handling.readers.pdc_reader import PDCClient, PDCError, check_server  # noqa: E402
+from aidrin.file_handling.readers.pdc_reader import PDCClient, PDCError, allow_sampling, check_server, plan_blocks  # noqa: E402
 
 _TMPDIR = os.environ.get("PDC_TMPDIR")
 if not _TMPDIR:
@@ -159,6 +159,15 @@ def test_cli_missing_object_fails_cleanly(dataset, client_port_free, tmp_path):
     assert f"PDC object 'missing_{dataset['tag']}' not found" in result.stderr
 
 
+def test_cli_sampled_completeness(dataset, client_port_free, tmp_path):
+    names = _names(dataset, "age", "income")
+    result = _cli("run", "completeness", _descriptor(tmp_path, names, sample={"rows": 20, "blocks": 4}))
+    assert result.returncode == 0, result.stderr
+    out = json.loads(result.stdout)
+    assert out["Overall Completeness"] == 1.0
+    assert (out["PDC sample"]["rows_read"], out["PDC sample"]["total_rows"]) == (20, N)
+
+
 # In-process tests: these connect this process to PDC for the rest of the run.
 
 
@@ -195,3 +204,23 @@ def test_missing_container(dataset, in_process_client, tmp_path):
     path = _descriptor(tmp_path, _names(dataset, "age"), container=f"missing_{dataset['tag']}")
     with pytest.raises(PDCError, match="container .* not found"):
         read_file((path, "data.pdc", ".pdc"))
+
+
+def test_sampled_read_returns_the_planned_rows(dataset, in_process_client, tmp_path):
+    names = _names(dataset, "age", "income")
+    path = _descriptor(tmp_path, names, sample={"rows": 20, "blocks": 4, "seed": 3})
+    with allow_sampling() as records:
+        df = read_file((path, "data.pdc", ".pdc"))
+    rows = np.concatenate([np.arange(a, b) for a, b in plan_blocks(N, 20, 4, 3)])
+    for name in names:
+        np.testing.assert_array_equal(df[name].to_numpy(), dataset["arrays"][name][rows])
+    assert records[0]["rows_read"] == 20
+
+
+def test_sampled_read_of_2d_object(dataset, in_process_client, tmp_path):
+    (grid,) = _names(dataset, "grid")
+    path = _descriptor(tmp_path, [grid], sample={"rows": 10, "blocks": 2})
+    with allow_sampling():
+        df = read_file((path, "data.pdc", ".pdc"))
+    rows = np.concatenate([np.arange(a, b) for a, b in plan_blocks(N, 10, 2, 0)])
+    np.testing.assert_array_equal(df.to_numpy(), dataset["arrays"][grid][rows])

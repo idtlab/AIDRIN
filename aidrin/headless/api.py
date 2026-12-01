@@ -1,4 +1,5 @@
 import base64
+import contextlib
 import json
 import math
 import os
@@ -661,6 +662,89 @@ def _tracking_params(metric_key, file_type, kwargs):
     return params
 
 
+# Metrics that read nothing beyond the columns their arguments name, so a PDC
+# run can fetch only those objects. Each tuple is a group of arguments whose
+# columns are pooled; an empty group turns projection off for that call (e.g.
+# null_count_trend with no target_columns covers every column). Metrics left
+# out read the whole table: the no-argument ones by design, and
+# differential_privacy because it drops rows with a null in *any* column and
+# saves the full noisy table, so a narrower read would change its result.
+_PDC_PROJECTED_ARGS: Dict[str, tuple] = {
+    "row_level_completeness": (("required_columns",),),
+    "duplicity_by_features": (("duplicate_columns",),),
+    "temporal_completeness": (("timestamp_column",),),
+    "null_count_trend": (("batch_column",), ("target_columns",)),
+    "correlations": (("columns",),),
+    "feature_relevance": (("target_column",), ("cat_columns", "num_columns")),
+    "class_imbalance": (("target_column",),),
+    "statistical_rates": (("y_true_column", "target_column"), ("sensitive_attribute_column", "sensitive_column")),
+    "representation_rate": (("columns",),),
+    "k_anonymity": (("quasi_identifiers",),),
+    "entropy_risk": (("quasi_identifiers",),),
+    "l_diversity": (("quasi_identifiers",), ("sensitive_column",)),
+    "t_closeness": (("quasi_identifiers",), ("sensitive_column",)),
+    "single_attribute_risk": (("id_column",), ("eval_columns",)),
+    "multiple_attribute_risk": (("id_column",), ("eval_columns",)),
+    "hipaa_compliance": (("columns",),),
+}
+
+
+# Metrics that can be estimated from a sample of rows: each reports
+# proportions or distribution statistics. Everything else is refused on a
+# sampled PDC descriptor, notably k-anonymity and the other privacy metrics
+# (a sample makes rare combinations look common), duplicity (duplicates in
+# unread rows are missed), HIPAA (a rare identifier can be missed),
+# constant_feature_count, and metrics that report absolute counts per group.
+_PDC_SAMPLE_SAFE = frozenset({
+    "completeness", "outliers", "skewness", "kurtosis", "max_pairwise_correlation",
+    "feature_coverage_ratio", "row_level_completeness", "correlations", "feature_relevance",
+    "class_imbalance", "statistical_rates", "representation_rate",
+})
+
+
+def _reads_pdc_descriptor(file_path: str, file_type: Optional[str], kwargs: Dict[str, Any]) -> bool:
+    """True when the built-in PDC reader decides what is read (no custom loader)."""
+    from aidrin.file_handling.custom_loader import get_active_loader_spec
+
+    if _normalize_file_type(file_type, file_path) != ".pdc":
+        return False
+    return not get_active_loader_spec(kwargs.get("loader") or kwargs.get("data_loader"))
+
+
+def _pdc_sample_spec(file_path: str, file_type: Optional[str], kwargs: Dict[str, Any]) -> Optional[Dict[str, int]]:
+    """The descriptor's ``"sample"`` entry, or None. A bad descriptor is left for the reader to report."""
+    from aidrin.file_handling.readers.pdc_reader import PDCError, load_descriptor
+
+    if not _reads_pdc_descriptor(file_path, file_type, kwargs):
+        return None
+    try:
+        return load_descriptor(file_path)["sample"]
+    except (OSError, PDCError):
+        return None
+
+
+def _pdc_projection(metric_name: str, file_path: str, file_type: Optional[str], kwargs: Dict[str, Any]) -> Optional[List[str]]:
+    """PDC objects a metric needs, or None to read every object in the descriptor.
+
+    Only for a ``.pdc`` input with no explicit ``selected_keys`` and no custom
+    loader (both already decide what is read).
+    """
+    from aidrin.file_handling.readers.pdc_reader import project_objects
+
+    groups = _PDC_PROJECTED_ARGS.get(metric_name.strip().lower().replace("-", "_"))
+    if not groups or not _reads_pdc_descriptor(file_path, file_type, kwargs):
+        return None
+    if _normalize_list(kwargs.get("selected_keys")):
+        return None
+    columns: List[str] = []
+    for group in groups:
+        found = [c for arg in group for c in (_normalize_list(kwargs.get(arg)) or [])]
+        if not found:
+            return None
+        columns.extend(found)
+    return project_objects(file_path, columns)
+
+
 def run_metric(
     metric_name: str,
     file_path: str,
@@ -674,10 +758,29 @@ def run_metric(
     **kwargs: Any,
 ) -> Dict[str, Any]:
     from aidrin.file_handling.custom_loader import using_custom_loader
+    from aidrin.file_handling.readers.pdc_reader import allow_sampling, pdc_read_session
 
-    with using_custom_loader(kwargs.get("loader") or kwargs.get("data_loader")):
-        with using_selected_keys(_normalize_list(kwargs.get("selected_keys"))):
-            return _run_metric_impl(
+    metric_key = metric_name.strip().lower().replace("-", "_")
+    sample = _pdc_sample_spec(file_path, file_type, kwargs)
+    if sample and metric_key not in _PDC_SAMPLE_SAFE:
+        return {
+            "Error": (
+                f"{metric_name} needs every row, and the PDC descriptor samples rows (\"sample\"). Run it "
+                "with a descriptor that has no \"sample\" entry."
+            ),
+            "ErrorType": "Sampling",
+        }
+
+    selected_keys = _normalize_list(kwargs.get("selected_keys"))
+    projected = _pdc_projection(metric_name, file_path, file_type, kwargs)
+    if projected:
+        _log_progress(f"PDC: reading only objects {', '.join(projected)} for {metric_name}", verbose)
+        selected_keys = projected
+
+    sampling = allow_sampling() if sample else contextlib.nullcontext([])
+    with pdc_read_session(), sampling as samples, using_custom_loader(kwargs.get("loader") or kwargs.get("data_loader")):
+        with using_selected_keys(selected_keys):
+            result = _run_metric_impl(
                 metric_name,
                 file_path,
                 file_type=file_type,
@@ -689,6 +792,17 @@ def run_metric(
                 session_id=session_id,
                 **kwargs,
             )
+    if samples and isinstance(result, dict):
+        # Every read in one metric uses the same plan; report what was read.
+        info = samples[-1]
+        result["PDC sample"] = {
+            "rows_read": info["rows_read"],
+            "total_rows": info["total_rows"],
+            "blocks": info["blocks"],
+            "seed": info["seed"],
+            "Description": "Estimated from a sample of rows; row counts in this result count sampled rows only.",
+        }
+    return result
 
 
 def _run_metric_impl(
@@ -1030,17 +1144,21 @@ def run_batch_metrics(
     session = mlflow_sink.start_session(file_path=config_obj.file_path)
     session_id = session.session_id if session else None
 
+    from aidrin.file_handling.readers.pdc_reader import pdc_read_session
+
     results: Dict[str, Any] = {}
     try:
-        for metric_name in metrics:
-            results[metric_name] = run_metric(
-                metric_name,
-                config_obj.file_path,
-                file_type=config_obj.file_type,
-                file_name=config_obj.file_name,
-                session_id=session_id,
-                **payload,
-            )
+        # One PDC read session for the batch: each object is fetched once.
+        with pdc_read_session():
+            for metric_name in metrics:
+                results[metric_name] = run_metric(
+                    metric_name,
+                    config_obj.file_path,
+                    file_type=config_obj.file_type,
+                    file_name=config_obj.file_name,
+                    session_id=session_id,
+                    **payload,
+                )
     finally:
         # report_path is optional and ignored when tracking is off; a missing
         # file is a warning inside the sink, never a failed batch.
@@ -1110,6 +1228,7 @@ def run_readiness_report(
     whose payloads are keyed by column name and must not be substring-stripped.
     """
     from aidrin.file_handling.custom_loader import using_custom_loader
+    from aidrin.file_handling.readers.pdc_reader import pdc_read_session
     from aidrin.report.builder import build_readiness_report
 
     if not os.path.exists(file_path):
@@ -1146,7 +1265,7 @@ def run_readiness_report(
 
     _log_progress(f"Building readiness report for {file_path}", verbose)
     start = time.time()
-    with using_custom_loader(loader):
+    with pdc_read_session(), using_custom_loader(loader):
         with using_selected_keys(_normalize_list(selected_keys)):
             report = build_readiness_report(
                 file_info,

@@ -132,6 +132,7 @@ def run_readiness_report_pdf(
     """
     # Lazy imports keep the JSON headless path free of WeasyPrint.
     from aidrin.file_handling.custom_loader import using_custom_loader
+    from aidrin.file_handling.readers.pdc_reader import pdc_read_session
     from aidrin.headless.api import (
         _log_progress,
         _normalize_list,
@@ -161,7 +162,7 @@ def run_readiness_report_pdf(
             strip_visualizations=True,
         )
 
-    with using_custom_loader(loader):
+    with pdc_read_session(), using_custom_loader(loader):
         with using_selected_keys(_normalize_list(selected_keys)):
             if sections is None:
                 _log_progress("Building readiness sections for PDF", verbose)
