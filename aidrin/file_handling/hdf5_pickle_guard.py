@@ -1,0 +1,114 @@
+"""Open pandas HDFStore files without PyTables' unrestricted unpickling.
+
+PyTables stores non-primitive attribute values as pickles and auto-unpickles
+them on read: any ``numpy.bytes_`` attribute ending in ``b'.'`` is fed to
+``pickle.loads`` with no allowlist (``tables/attributeset.py``). Reading one
+metadata attribute of an untrusted ``.h5`` file therefore executes whatever
+the file's author put there (CVE-2026-134019, GHSA-3r7g-mq96-7hhc, critical).
+AIDRIN reads uploaded datasets, so every HDF5 read is an untrusted read.
+
+PyTables 3.11.1 is the newest release and has no opt-out; 3.12 is expected to
+add ``allow_pickle=False``/``tables.parameters.ALLOW_PICKLE``, still defaulting
+to on. Until then we replace the unpickler used for attributes with one that
+only reconstructs the handful of types pandas actually round-trips through
+attributes (timezones, date offsets, numpy scalars, PyTables filters).
+Anything else raises instead of being constructed.
+
+Route every ``pd.HDFStore`` open through :func:`open_hdf_store` so the guard is
+in place before PyTables touches a file.
+"""
+
+import io
+import logging
+import pickle
+
+import pandas as pd
+import tables.atom
+import tables.attributeset
+
+# Exact module.name pairs that may be reconstructed.
+_ALLOWED_GLOBALS = frozenset(
+    [
+        "builtins.bytearray",
+        "builtins.complex",
+        "builtins.frozenset",
+        "builtins.set",
+        "copyreg._reconstructor",
+        "numpy.dtype",
+        "numpy.ndarray",
+        "numpy.core.multiarray.scalar",
+        "numpy.core.multiarray._reconstruct",
+        "numpy._core.multiarray.scalar",
+        "numpy._core.multiarray._reconstruct",
+        "tables.filters.Filters",
+    ]
+)
+
+# Module trees whose every member is a value constructor: dates, timezones and
+# pandas' date offsets. These hold no callable that touches the filesystem,
+# a subprocess or the interpreter.
+_ALLOWED_MODULES = (
+    "datetime",
+    "dateutil.tz",
+    "pandas._libs.tslibs",
+    "pytz",
+    "zoneinfo",
+)
+
+
+logger = logging.getLogger(__name__)
+
+
+class UnsafeHDF5Attribute(pickle.UnpicklingError):
+    """Raised when an HDF5 pickle names a type we will not reconstruct."""
+
+
+class _RestrictedUnpickler(pickle.Unpickler):
+    def find_class(self, module, name):
+        if f"{module}.{name}" in _ALLOWED_GLOBALS or any(
+            module == allowed or module.startswith(f"{allowed}.")
+            for allowed in _ALLOWED_MODULES
+        ):
+            return super().find_class(module, name)
+        # PyTables swallows unpickling errors on the attribute path and hands
+        # back the raw bytes, so without this line a blocked payload would be
+        # invisible.
+        logger.warning(
+            "Refused to unpickle '%s.%s' from an HDF5 file; it may be "
+            "malicious (CVE-2026-134019).",
+            module,
+            name,
+        )
+        raise UnsafeHDF5Attribute(f"refusing to unpickle '{module}.{name}'")
+
+
+class _RestrictedPickleModule:
+    """Stand-in for the ``pickle`` module PyTables reads attributes with.
+
+    Writing keeps the real pickler: only loading untrusted bytes is restricted.
+    """
+
+    HIGHEST_PROTOCOL = pickle.HIGHEST_PROTOCOL
+    UnpicklingError = pickle.UnpicklingError
+    dumps = staticmethod(pickle.dumps)
+
+    @staticmethod
+    def loads(data, **kwargs):
+        return _RestrictedUnpickler(io.BytesIO(data), **kwargs).load()
+
+
+def install():
+    """Restrict PyTables' unpickling process-wide. Idempotent.
+
+    Covers both pickle readers: HDF5 attributes (``tables.attributeset``) and
+    ``ObjectAtom`` values, which pandas stores reach as well
+    (``tables.atom``).
+    """
+    tables.attributeset.pickle = _RestrictedPickleModule
+    tables.atom.pickle = _RestrictedPickleModule
+
+
+def open_hdf_store(file_path, mode="r", **kwargs):
+    """``pd.HDFStore`` with the attribute-unpickling guard installed."""
+    install()
+    return pd.HDFStore(file_path, mode=mode, **kwargs)
