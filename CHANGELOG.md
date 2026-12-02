@@ -3,6 +3,19 @@
 All notable changes to AIDRIN are documented here. This project loosely follows
 [Keep a Changelog](https://keepachangelog.com/) conventions.
 
+## [Unreleased]
+
+### Changed (breaking)
+
+- **CLI exits 1 when a run fails** (#296). `aidrin run`, the bare metric form,
+  `batch`, `summarize` and `data-quality` used to exit 0 even when the result
+  carried `ErrorType` (a validation or processing error). They now exit 1 and
+  write `Error: <ErrorType>: <message>` to stderr. The error JSON is still
+  printed to stdout (and to `-o`), and summary modes print it instead of an
+  empty summary. A plain `{"Error": ...}` result (the metric cannot score the
+  input) and a per-metric error inside `batch` still exit 0. Scripts that
+  relied on the old always-0 exit code need updating.
+
 ## [2026.11.1] - 2026-11-13
 
 ### Added
