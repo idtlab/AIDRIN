@@ -78,9 +78,14 @@ jobs:
           printf 'age,income\n25,<=50K\n40,>50K\n,<=50K\n33,>50K\n' > smoke.csv
           /tmp/smoke/bin/python -c "import aidrin; print('aidrin', aidrin.__version__)"
           /tmp/smoke/bin/aidrin list
+          # No pipefail here, so this pipeline's exit code is tee's: the grep is
+          # what actually asserts the summary rendered.
           /tmp/smoke/bin/aidrin data-quality smoke.csv | tee dq.txt
           grep -Eq 'Completeness: +[0-9]' dq.txt
-          /tmp/smoke/bin/aidrin run class-imbalance smoke.csv income
+          # A failed run now exits 1, but keep asserting the result shape too: a
+          # metric that returns an empty dict or renames its keys still exits 0.
+          /tmp/smoke/bin/aidrin run class-imbalance smoke.csv income -o ci.json
+          /tmp/smoke/bin/python -c "import json; r = json.load(open('ci.json')); assert 'Error' not in r and 'Imbalance degree' in r, r"
 
       - uses: actions/upload-artifact@v4
         with:

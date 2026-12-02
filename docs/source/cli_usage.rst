@@ -598,9 +598,11 @@ Exit codes
 ~~~~~~~~~~
 
 ``run``, the bare metric form, ``batch``, ``summarize`` and ``data-quality`` exit
-**1** when the run fails, so scripts and CI can check the exit code. A failed run
-still prints its JSON (with ``Error`` and ``ErrorType`` keys) to stdout, and to the
-``-o`` file if given, and also writes ``Error: <ErrorType>: <message>`` to stderr.
+**1** when the run fails, so scripts and CI can check the exit code. A failed
+local run still prints its JSON (with ``Error`` and ``ErrorType`` keys) to stdout,
+and to the ``-o`` file if given, and also writes ``Error: <ErrorType>: <message>``
+to stderr. A failed ``aidrin remote`` run writes only the stderr line: it leaves
+stdout empty and does not create the ``-o`` file (see :doc:`remote`).
 In summary mode (``data-quality`` without ``--detail``, ``summarize --summary``)
 the error JSON is printed instead of the summary.
 

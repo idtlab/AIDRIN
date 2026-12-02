@@ -166,9 +166,11 @@ def _fail_on_remote_error(result: object, remote_opts) -> None:
     return a plain ``{"Error": "No numerical features found in the dataset."}``
     as an ordinary result for input they cannot score, which the local CLI
     prints and exits 0 on; the worker passes such a result back untouched.
-    ``ErrorType`` is set only by the runner's ``except`` wrapper, so requiring
-    it separates "the worker raised" from "the metric reported a problem", and
-    remote keeps matching local in both cases.
+    ``ErrorType`` is set only on an exception path -- by a metric module's own
+    ``except`` block (see ``class_imbalance.py``, ``privacy_measure.py``) or by
+    the runner wrapping the call -- and never on a result the metric computed.
+    Requiring it separates "something raised" from "the metric reported a
+    problem", and remote keeps matching local in both cases.
 
     Only a *top-level* error counts: a batch result is keyed by metric name, so
     an error nested under one metric is that metric failing, which the local
@@ -181,11 +183,12 @@ def _fail_on_remote_error(result: object, remote_opts) -> None:
 
 
 def _is_failed_run(result: object) -> bool:
-    """True when the runner's ``except`` wrapper caught a raised exception.
+    """True when the result came back off an exception path.
 
     See ``_fail_on_remote_error`` for why ``ErrorType``, not ``Error``, marks
-    a failure. Only the top level counts, so a batch with one failed metric
-    still succeeds and reports that metric's error in its JSON.
+    a failure, and where it gets set. Only the top level counts, so a batch
+    with one failed metric still succeeds and reports that metric's error in
+    its JSON.
     """
     return isinstance(result, dict) and "ErrorType" in result
 

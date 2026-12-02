@@ -1027,9 +1027,19 @@ class TestLocalFailuresExitNonZero(unittest.TestCase):
         self._assert_failed_with_json(out, err, code)
 
     def test_shortcut_error_result_exits_1(self):
+        # `aidrin completeness ...` is rewritten to `["run", "completeness"]`
+        # before parse_args, so this covers the `run` branch, not the
+        # (currently unreachable) top-level-shortcut branch in main().
         with patch("aidrin.headless.api.run_metric", return_value=self.ERROR_RESULT):
             out, err, code = _run_cli("completeness", self.csv)
         self._assert_failed_with_json(out, err, code)
+
+    # The next three commands cannot produce a top-level ``ErrorType`` locally:
+    # data-quality and batch go through run_batch_metrics, which keys its result
+    # by metric name, and summarize_dataset raises instead of returning an error
+    # dict. A real failure in them already exits 1 via main()'s except handler
+    # (see TestCLIErrorHandling). These patch the API to check that _exit_if_failed
+    # keeps the remote path, which *can* return that shape, behaving the same.
 
     def test_data_quality_error_result_exits_1_instead_of_summarizing(self):
         with patch("aidrin.headless.api.run_data_quality", return_value=self.ERROR_RESULT):
