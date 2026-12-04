@@ -1,5 +1,7 @@
 import csv
+from decimal import Decimal
 
+import numpy as np
 import pandas as pd
 
 from aidrin.file_handling.readers.base_reader import BaseFileReader
@@ -11,8 +13,36 @@ _SNIFF_BYTES = 64 * 1024
 
 
 class csvReader(BaseFileReader):
-    def read(self):
-        return pd.read_csv(self.file_path, index_col=False, sep=self._detect_delimiter())
+    def read(self, *, nullable=False):
+        options = {"index_col": False, "sep": self._detect_delimiter()}
+        if not nullable:
+            return pd.read_csv(self.file_path, **options)
+
+        # Infer nullable integers in the C parser, before a blank can cause a
+        # float conversion. Converting an already parsed frame is too late.
+        frame = pd.read_csv(self.file_path, dtype_backend="numpy_nullable", float_precision="round_trip", **options)
+        tokens = pd.read_csv(self.file_path, dtype="string", **options)
+        if not frame.isna().equals(tokens.isna()):
+            raise ValueError("CSV nullable parsing changed missing values; use a lossless tabular format")
+        for column in frame.select_dtypes(include="floating"):
+            text = tokens[column]
+            # A token spelled exactly as its float's shortest repr round-trips,
+            # so only the rest need the per-value Decimal comparison below.
+            shortest = frame[column].to_numpy(dtype="float64", na_value=np.nan).astype(str)
+            differs = text.notna() & (text.str.strip() != shortest)
+            for value, token in zip(frame[column][differs], text[differs]):
+                # Compare decimal values, not binary representations: ordinary
+                # decimals such as 0.1 are valid, but rounded IDs spelled with
+                # .0 or an exponent must not become false duplicates either.
+                if Decimal(token.strip()) != Decimal(str(float(value))):
+                    raise ValueError(f"CSV column {column!r} contains values that lose numeric precision")
+        # Match the ordinary reader's text dtype (object on pandas 2, str on
+        # pandas 3), so CSV/text stacks with other formats remain compatible.
+        for column in frame:
+            if isinstance(frame[column].dtype, pd.StringDtype):
+                values = frame[column].astype(pd.Series([], dtype=str).dtype)
+                frame[column] = values.where(values.notna(), float("nan"))
+        return frame
 
     def _detect_delimiter(self):
         """Delimiter reported by csv.Sniffer, or comma when it cannot tell.
