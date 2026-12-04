@@ -43,7 +43,7 @@ shown in the top bar.
   parsed dtypes. CSV integers use nullable dtypes, so blanks in different
   numeric columns do not force integer-to-float conversion. Nullable and
   NumPy versions of the same numeric dtype are compatible. An entirely blank
-  numeric column adopts the type of a populated counterpart. Integer/decimal
+  column, numeric or text, adopts the type of a populated counterpart. Integer/decimal
   or other type mismatches are rejected rather than coerced.
   For duplicity, this includes duplicates that appear across source files.
   For outliers, the thresholds use the combined data.

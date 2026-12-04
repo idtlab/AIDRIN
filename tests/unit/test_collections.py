@@ -401,6 +401,23 @@ def test_stacked_numeric_column_can_be_wholly_missing_in_one_member(tmp_path, re
     assert [s["start_row"] for s in dataset["sources"]] == [0, 2]
 
 
+@pytest.mark.parametrize("reverse", [False, True])
+def test_stacked_text_column_can_be_wholly_missing_in_one_member(tmp_path, reverse):
+    # An all-blank CSV column parses as numeric; it must still stack with text in another file.
+    (tmp_path / "a.csv").write_text("x,note\n1,\n2,\n")
+    (tmp_path / "b.csv").write_text("x,note\n3,hi\n4,hi\n")
+    files = [CollectionMember(name, str(tmp_path / f"{name}.csv")) for name in ("a", "b")]
+    if reverse:
+        files.reverse()
+    result = run_collection_metrics(files, [{"name": "completeness"}, {"name": "duplicity"}], "stacked")
+    dataset = result["datasets"][0]
+    assert dataset["status"] == "ok"
+    assert dataset["metrics"]["completeness"]["Completeness scores"] == {"x": 1., "note": .5}
+    assert dataset["metrics"]["duplicity"]["Duplicity scores"]["Overall duplicity of the dataset"] == 0.
+    table = make_collection_table(files, [member.load(stacked=True) for member in files])
+    assert table.frame["note"].dropna().tolist() == ["hi", "hi"]
+
+
 def test_stacked_csv_and_excel_text_missing_values_keep_duplicate_identity(tmp_path):
     csv = tmp_path / "a.csv"
     excel = tmp_path / "b.xlsx"

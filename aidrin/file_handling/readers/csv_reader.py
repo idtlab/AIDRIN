@@ -1,6 +1,7 @@
 import csv
 from decimal import Decimal
 
+import numpy as np
 import pandas as pd
 
 from aidrin.file_handling.readers.base_reader import BaseFileReader
@@ -24,11 +25,16 @@ class csvReader(BaseFileReader):
         if not frame.isna().equals(tokens.isna()):
             raise ValueError("CSV nullable parsing changed missing values; use a lossless tabular format")
         for column in frame.select_dtypes(include="floating"):
-            for value, token in zip(frame[column], tokens[column]):
+            text = tokens[column]
+            # A token spelled exactly as its float's shortest repr round-trips,
+            # so only the rest need the per-value Decimal comparison below.
+            shortest = frame[column].to_numpy(dtype="float64", na_value=np.nan).astype(str)
+            differs = text.notna() & (text.str.strip() != shortest)
+            for value, token in zip(frame[column][differs], text[differs]):
                 # Compare decimal values, not binary representations: ordinary
                 # decimals such as 0.1 are valid, but rounded IDs spelled with
                 # .0 or an exponent must not become false duplicates either.
-                if pd.notna(token) and Decimal(token.strip()) != Decimal(str(float(value))):
+                if Decimal(token.strip()) != Decimal(str(float(value))):
                     raise ValueError(f"CSV column {column!r} contains values that lose numeric precision")
         # Match the ordinary reader's text dtype (object on pandas 2, str on
         # pandas 3), so CSV/text stacks with other formats remain compatible.

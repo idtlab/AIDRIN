@@ -134,14 +134,14 @@ def make_collection_table(members, frames):
     Column order follows the first member. Reordered columns are aligned by
     name. Nullable and NumPy versions of the same numeric dtype are compatible;
     other dtype differences are rejected, including integer/float promotion
-    that could round large integer ticks. Wholly missing numeric columns can
+    that could round large integer ticks. Wholly missing columns can
     adopt the dtype of an observed counterpart without converting any values.
     """
     first = frames[0]
     for member, frame in zip(members, frames):
         if set(frame.columns) != set(first.columns):
             raise ValueError(f"{member.display_name}: stacked inputs must have the same column names")
-    # A wholly missing numeric column has no observed values to infer from.
+    # A wholly missing column has no observed values to infer from.
     # Use the first populated member's dtype, regardless of selection order.
     references = {column: next((frame[column] for frame in frames if frame[column].notna().any()), first[column])
                   for column in first.columns}
@@ -153,10 +153,13 @@ def make_collection_table(members, frames):
         for column, reference in references.items():
             if _stack_dtype(frame[column].dtype) == _stack_dtype(reference.dtype):
                 continue
-            if not (frame[column].isna().all() and pd.api.types.is_numeric_dtype(frame[column].dtype)
-                    and pd.api.types.is_numeric_dtype(reference.dtype)):
+            if not frame[column].isna().all():
                 raise ValueError(f"{member.display_name}: stacked inputs must have the same parsed column dtypes")
             dtype = reference.dtype
+            if not pd.api.types.is_numeric_dtype(dtype):
+                # An all-blank CSV column parses as numeric; it holds no values, so it takes the text/other dtype.
+                aligned_frame[column] = pd.Series(float("nan"), index=frame.index, dtype=dtype)
+                continue
             if dtype.kind in "iu":
                 dtype = f"{'U' if dtype.kind == 'u' else ''}Int{dtype.itemsize * 8}"
             elif dtype.kind == "b":
