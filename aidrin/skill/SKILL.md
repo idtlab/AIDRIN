@@ -286,7 +286,7 @@ for minutes with no visible checkpoint.
 **CLI path (fallback):**
 - Default: one `aidrin run <metric> <file> <args...>` per metric. This isolates errors.
 - Batch the zero-arg baseline: `aidrin batch <config>` with `{"file_path": "...", "metrics": ["completeness","duplicity","outliers"]}`.
-- NOTE: `aidrin run` exits 0 even on failure — detect failures by checking the JSON output for an `Error`/`ErrorType` key, not the exit code.
+- NOTE: `aidrin run` exits 1 when the result has `ErrorType`, but a plain `Error` result exits 0, so always check the JSON for an `Error` key, not just the exit code.
 - Args are positional — see [reference/metrics.md](reference/metrics.md) for order.
 
 **Domain-grounded pipeline (if requested in Step 2):**
@@ -546,7 +546,7 @@ text to an external LLM endpoint — say so before running it.
 - Failures surface as `Error`/`ErrorType` keys in the returned JSON — not as raised exceptions.
 
 **CLI:**
-- `aidrin run` returns exit 0 even when a metric fails; detect failures via `Error`/`ErrorType` in the JSON output.
+- `aidrin run` exits 1 only when the result has `ErrorType`; a plain `Error` result exits 0. Detect failures via `Error` in the JSON output.
 - Per-metric args are **positional**, in the order shown by `aidrin run <metric> -h`. NOT `--flags`. Quote comma-separated column lists: `"zip,age"`.
 - `aidrin run` does not write images. `aidrin batch` does: it writes visualization PNGs to `/tmp/aidrin_images` unless the config sets `"save-images": false`, or `"image-dir"` to send them elsewhere.
 - If `aidrin` is not on PATH, see [reference/installation.md](reference/installation.md).
