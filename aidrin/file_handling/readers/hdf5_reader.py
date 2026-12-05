@@ -6,6 +6,7 @@ import numpy as np
 import pandas as pd
 from flask import current_app, session
 
+from aidrin.file_handling.hdf5_pickle_guard import open_hdf_store
 from aidrin.file_handling.readers.base_reader import BaseFileReader
 from aidrin.file_handling.row_units import ROW_UNIT_ATTR
 
@@ -774,7 +775,7 @@ class hdf5Reader(BaseFileReader):
         into the data, so only pandas can map them back to the original frame.
         """
         try:
-            with pd.HDFStore(self.file_path, mode="r") as store:
+            with open_hdf_store(self.file_path) as store:
                 keys = list(store.keys())
                 if not keys:
                     self.logger.warning(
@@ -783,13 +784,13 @@ class hdf5Reader(BaseFileReader):
                     return None
                 df = store.get(self._select_store_key(keys))
         except Exception as exc:
-            self.logger.warning(
-                "Could not decode pandas HDFStore '%s' (%s); "
-                "falling back to raw dataset traversal.",
-                self.file_path,
-                exc,
-            )
-            return None
+            # No fallback to raw traversal: that walks pandas' private block
+            # layout and returns axis labels and pickle bytes as if they were
+            # data, so metrics would score storage internals. This also covers
+            # a store the HDF5 pickle guard refused.
+            raise ValueError(
+                f"Could not decode pandas HDFStore '{self.file_path}': {exc}"
+            ) from exc
 
         if isinstance(df, pd.Series):
             df = df.to_frame()
