@@ -13,6 +13,7 @@ import logging
 import pandas as pd
 
 from aidrin.file_handling.file_parser import read_file
+from aidrin.file_handling.readers.base_reader import exact_integer_values
 
 
 SOURCE_COLUMNS = ("__aidrin_source_id", "__aidrin_source_row")
@@ -42,7 +43,7 @@ class CollectionMember:
     def display_name(self):
         return self.name or Path(self.path).name
 
-    def load(self, *, stacked=False):
+    def load(self, *, stacked=False, allow_csv_integer_metadata=False):
         # Reuse the same format aliases as CLI/library calls. Import lazily to
         # avoid a dependency cycle while the metric registry is being imported.
         from aidrin.headless.runners import _normalize_file_type
@@ -51,7 +52,12 @@ class CollectionMember:
         file_type = _normalize_file_type(self.file_type, self.path)
         try:
             with using_builtin_readers():
-                frame = read_file((self.path, self.display_name, file_type, []), write_cache=False, nullable_csv=stacked)
+                frame = read_file(
+                    (self.path, self.display_name, file_type, []),
+                    write_cache=False,
+                    nullable_csv=stacked,
+                    allow_csv_integer_metadata=allow_csv_integer_metadata,
+                )
         except Exception as exc:
             logger.exception("Collection member read failed: %s", self.id)
             raise ValueError(f"{self.display_name}: unable to read a table; verify its format and dataset layout: {exc}") from exc
@@ -168,7 +174,14 @@ def make_collection_table(members, frames):
         sources.append({"id": member.id, "name": member.display_name, "start_row": offset, "row_count": len(frame)})
         offset += len(frame)
         aligned.append(aligned_frame)
-    return CollectionTable(pd.concat(aligned, ignore_index=True), sources)
+    combined = pd.concat(aligned, ignore_index=True)
+    exact_columns = [exact_integer_values(frame) for frame in aligned]
+    for name in set().union(*exact_columns):
+        values = []
+        for frame, exact in zip(aligned, exact_columns):
+            values.extend(exact[name] if name in exact else frame[name].tolist())
+        exact_integer_values(combined, create=True)[name] = tuple(values)
+    return CollectionTable(combined, sources)
 
 
 @contextmanager
