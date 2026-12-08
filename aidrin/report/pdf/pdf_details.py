@@ -6,6 +6,8 @@ import json
 from html import escape
 from typing import Any
 
+from aidrin.report.charts import render_paged_feature_bars
+
 _MAX_DETAIL_TABLE_ROWS = 50
 _MAX_DETAIL_LIST_ITEMS = 50
 _MAX_PRE_CHARS = 4000
@@ -241,20 +243,81 @@ def prepare_overview_details(section: dict, viz: dict[str, Any] | None) -> dict[
     return _section_blocks(blocks, "Detailed statistics & distributions")
 
 
+def _paged_feature_bar_title(base: str, index: int, total: int) -> str:
+    """Plain title for one page; ``Base (i/n)`` when there are multiple pages."""
+    if total <= 1:
+        return base
+    return f"{base} ({index}/{total})"
+
+
+def _append_feature_bar_charts(
+    blocks: list[dict[str, Any] | None],
+    *,
+    scores: dict[str, Any] | None,
+    color: str,
+    xlabel: str,
+    unit_interval: bool,
+    base_title: str,
+    error_label: str,
+    fallback_b64: str | None,
+    error: str | None,
+) -> None:
+    """Prefer paged charts from scores; fall back to a single stored image."""
+    images: list[str] = []
+    if scores:
+        images, _skipped = render_paged_feature_bars(
+            scores,
+            color=color,
+            xlabel=xlabel,
+            unit_interval=unit_interval,
+        )
+    if images:
+        total = len(images)
+        for i, image_b64 in enumerate(images, start=1):
+            blocks.append(
+                _chart_wide(
+                    _paged_feature_bar_title(base_title, i, total),
+                    image_b64,
+                    size="feature_bars",
+                )
+            )
+        return
+    if fallback_b64:
+        blocks.append(_chart_wide(base_title, fallback_b64))
+    elif error:
+        blocks.append(_note(f"{error_label}: {error}"))
+
+
 def prepare_data_quality_details(section: dict, viz: dict[str, Any] | None) -> dict[str, Any] | None:
     blocks: list[dict[str, Any] | None] = []
     det = section.get("details") or {}
-    compl_b64 = (viz or {}).get("completeness") or (det.get("completeness") or {}).get("visualization")
-    out_b64 = (viz or {}).get("outliers") or (det.get("outliers") or {}).get("visualization")
-    if compl_b64:
-        blocks.append(_chart_wide("Completeness by feature", compl_b64))
-    elif (det.get("completeness") or {}).get("error"):
-        blocks.append(_note(f"Completeness: {det['completeness']['error']}"))
+    compl_det = det.get("completeness") or {}
     outliers_det = det.get("outliers") or {}
-    if out_b64:
-        blocks.append(_chart_wide("Outliers by feature", out_b64))
-    elif outliers_det.get("error"):
-        blocks.append(_note(f"Outliers: {outliers_det['error']}"))
+    compl_b64 = (viz or {}).get("completeness") or compl_det.get("visualization")
+    out_b64 = (viz or {}).get("outliers") or outliers_det.get("visualization")
+
+    _append_feature_bar_charts(
+        blocks,
+        scores=compl_det.get("scores"),
+        color="#4485F4",
+        xlabel="Completeness Score",
+        unit_interval=True,
+        base_title="Completeness by feature",
+        error_label="Completeness",
+        fallback_b64=compl_b64,
+        error=compl_det.get("error"),
+    )
+    _append_feature_bar_charts(
+        blocks,
+        scores=outliers_det.get("scores"),
+        color="#D86470",
+        xlabel="Proportion of Outliers",
+        unit_interval=False,
+        base_title="Outliers by feature",
+        error_label="Outliers",
+        fallback_b64=out_b64,
+        error=outliers_det.get("error"),
+    )
     if outliers_det.get("note"):
         blocks.append(_note(outliers_det["note"]))
     return _section_blocks(blocks, "Detailed charts")

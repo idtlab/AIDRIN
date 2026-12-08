@@ -1,7 +1,14 @@
 """Unit tests for full readiness report PDF details."""
 
+import base64
+import io
 import unittest
 
+from aidrin.report.charts import (
+    FEATURE_BAR_INCHES_PER_FEATURE,
+    FEATURE_BAR_PAGE_SIZE,
+    feature_bar_figure_height,
+)
 from web.readiness.pdf_details import (
     _fmt_compact_num,
     build_pdf_section_details,
@@ -195,6 +202,83 @@ class TestReadinessPdfDetails(unittest.TestCase):
         charts = [b for b in details["blocks"] if b["type"] == "chart_wide"]
         self.assertEqual(len(charts), 1)
         self.assertEqual(charts[0]["title"], "Outliers by feature")
+
+    def test_prepare_data_quality_details_single_page_keeps_plain_title(self):
+        details = prepare_data_quality_details(
+            {
+                "details": {
+                    "completeness": {"scores": {"a": 1.0, "b": 0.9}},
+                    "outliers": {"scores": {"a": 0.1}},
+                }
+            },
+            None,
+        )
+        titles = [b["title"] for b in details["blocks"] if b["type"] == "chart_wide"]
+        self.assertEqual(titles, ["Completeness by feature", "Outliers by feature"])
+        for block in details["blocks"]:
+            if block["type"] == "chart_wide":
+                self.assertEqual(block["size"], "feature_bars")
+
+    def test_prepare_data_quality_details_falls_back_to_single_image(self):
+        details = prepare_data_quality_details(
+            {
+                "details": {
+                    "completeness": {"visualization": "compl-b64"},
+                    "outliers": {"visualization": "out-b64"},
+                }
+            },
+            None,
+        )
+        charts = [b for b in details["blocks"] if b["type"] == "chart_wide"]
+        self.assertEqual(len(charts), 2)
+        self.assertEqual(charts[0]["title"], "Completeness by feature")
+        self.assertEqual(charts[0]["image_b64"], "compl-b64")
+        self.assertIsNone(charts[0].get("size"))
+        self.assertEqual(charts[1]["title"], "Outliers by feature")
+        self.assertEqual(charts[1]["image_b64"], "out-b64")
+
+    def test_prepare_data_quality_details_pages_70_features_without_downscale(self):
+        """70 features → 3 pages; each full page keeps ~0.3 in/feature at 150 dpi."""
+        from PIL import Image
+
+        n_features = 70
+        scores = {f"f{i}": (i % 10) / 10.0 for i in range(n_features)}
+        details = prepare_data_quality_details(
+            {"details": {"completeness": {"scores": scores, "visualization": "unused"}}},
+            None,
+        )
+        charts = [b for b in details["blocks"] if b["type"] == "chart_wide"]
+        expected_pages = (n_features + FEATURE_BAR_PAGE_SIZE - 1) // FEATURE_BAR_PAGE_SIZE
+        self.assertEqual(expected_pages, 3)
+        self.assertEqual(len(charts), expected_pages)
+        self.assertEqual(
+            [c["title"] for c in charts],
+            [
+                "Completeness by feature (1/3)",
+                "Completeness by feature (2/3)",
+                "Completeness by feature (3/3)",
+            ],
+        )
+
+        dpi = 150
+        page_counts = [
+            FEATURE_BAR_PAGE_SIZE,
+            FEATURE_BAR_PAGE_SIZE,
+            n_features - 2 * FEATURE_BAR_PAGE_SIZE,
+        ]
+        for chart, n_on_page in zip(charts, page_counts):
+            raw = base64.b64decode(chart["image_b64"])
+            with Image.open(io.BytesIO(raw)) as img:
+                # tight_layout trims a little; require height stay near the figure inches.
+                expected_px = feature_bar_figure_height(n_on_page) * dpi
+                self.assertGreaterEqual(
+                    img.height,
+                    expected_px * 0.85,
+                    msg=f"page with {n_on_page} features was scaled down ({img.height}px)",
+                )
+            if n_on_page >= FEATURE_BAR_PAGE_SIZE:
+                inches_per_feature = feature_bar_figure_height(n_on_page) / n_on_page
+                self.assertAlmostEqual(inches_per_feature, FEATURE_BAR_INCHES_PER_FEATURE)
 
     def test_prepare_fair_compliance_details_skips_principles_and_chart(self):
         details = prepare_fair_compliance_details(
