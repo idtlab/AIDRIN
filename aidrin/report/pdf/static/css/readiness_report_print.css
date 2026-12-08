@@ -965,6 +965,19 @@ table.data.details-table-paired_exclusions td.mono {
   max-height: 72mm;
 }
 
+/* Completeness / Outliers feature bars: one page per image, no max-height squash. */
+.chart-figure-wide-feature_bars {
+  page-break-before: always;
+  break-before: page;
+  page-break-inside: avoid;
+  break-inside: avoid;
+}
+
+.chart-figure-wide-feature_bars img {
+  max-height: none;
+  object-fit: unset;
+}
+
 .page-break {
   page-break-before: always;
 }
