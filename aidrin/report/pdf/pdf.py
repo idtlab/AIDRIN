@@ -281,12 +281,14 @@ def _prepare_data_quality(dq: dict) -> dict:
             }
         )
     scope = (dq.get("auto_selection") or {}).get("selection_criteria", {}).get("analysis_scope", {})
+    outliers_note = ((dq.get("details") or {}).get("outliers") or {}).get("note")
     return {
         "grade": dq.get("grade"),
         "grade_status": dq.get("grade_status"),
         "kpis": _kpi_tiles(dq),
         "auto_selection": scope,
         "needs_attention": blocks,
+        "note": outliers_note,
         "empty_message": "No data quality issues detected — all features complete, no duplicates, no outliers.",
     }
 

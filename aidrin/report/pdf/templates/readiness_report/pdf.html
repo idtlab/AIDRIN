@@ -137,6 +137,9 @@
       {% if loop.index % 3 == 0 and not loop.last %}</tr><tr>{% endif %}
       {% endfor %}
     </tr></table>
+    {% if data_quality.note %}
+    <p class="muted">{{ data_quality.note }}</p>
+    {% endif %}
     {% set needs_attention = data_quality.needs_attention %}
     {% set empty_message = data_quality.empty_message %}
     {% include "readiness_report/_pdf_needs_attention.html" %}
