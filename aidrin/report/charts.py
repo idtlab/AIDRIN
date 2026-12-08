@@ -1,14 +1,17 @@
-"""Overview distribution charts for the readiness report (web + headless).
+"""Chart helpers for the readiness report (web + headless).
 
-Matplotlib helpers used by dataset-overview visualizations. Kept in ``aidrin``
-so CLI PDF / ``--viz`` do not need the ``web`` package.
+Matplotlib helpers used by dataset-overview visualizations and PDF feature-bar
+paging. Kept in ``aidrin`` so CLI PDF / ``--viz`` do not need the ``web`` package.
 """
 
 from __future__ import annotations
 
 import base64
 import io
+import math
 import threading
+from collections.abc import Mapping
+from typing import Any
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -433,3 +436,178 @@ def categorical_distribution_charts(df, top_n=10):
             img_buffer.close()
 
     return charts
+
+
+# ---------------------------------------------------------------------------
+# Paged feature-score bar charts (PDF Completeness / Outliers details)
+# ---------------------------------------------------------------------------
+
+# Match the Completeness / Outliers metric producers: 0.3 in per feature, min
+# height 3 in, width 8 in, bar height 0.7 in data coordinates.
+FEATURE_BAR_PAGE_SIZE = 30
+FEATURE_BAR_INCHES_PER_FEATURE = 0.3
+FEATURE_BAR_MIN_HEIGHT_IN = 3.0
+FEATURE_BAR_FIG_WIDTH_IN = 8.0
+FEATURE_BAR_BAR_HEIGHT = 0.7
+_FEATURE_BAR_TEXT_COLOR = "#6b7280"
+
+
+def feature_bar_figure_height(n_features: int) -> float:
+    """Figure height in inches for a page with ``n_features`` bars.
+
+    Same rule as the Completeness / Outliers metric charts: ``max(3, n * 0.3)``.
+    A short last page therefore never makes bars thinner than a full page.
+    """
+    if n_features <= 0:
+        return 0.0
+    return max(FEATURE_BAR_MIN_HEIGHT_IN, n_features * FEATURE_BAR_INCHES_PER_FEATURE)
+
+
+def _finite_feature_scores(scores: Mapping[Any, Any]) -> tuple[list[str], list[float], int]:
+    """Keep finite numeric scores; return labels, values, and skip count."""
+    labels: list[str] = []
+    values: list[float] = []
+    skipped = 0
+    for key, raw in scores.items():
+        try:
+            val = float(raw)
+        except (TypeError, ValueError):
+            skipped += 1
+            continue
+        if not math.isfinite(val):
+            skipped += 1
+            continue
+        labels.append(str(key))
+        values.append(val)
+    return labels, values, skipped
+
+
+def _render_feature_bar_page(
+    labels: list[str],
+    values: list[float],
+    *,
+    color: str,
+    xlabel: str,
+    unit_interval: bool,
+) -> str:
+    """Render one horizontal bar page; caller must hold ``MATPLOTLIB_PLOT_LOCK``."""
+    n = len(labels)
+    fig_height = feature_bar_figure_height(n)
+    fig, ax = plt.subplots(figsize=(FEATURE_BAR_FIG_WIDTH_IN, fig_height))
+    fig.patch.set_alpha(0)
+    ax.set_facecolor("none")
+
+    bars = ax.barh(range(n), values, color=color, height=FEATURE_BAR_BAR_HEIGHT)
+    ax.set_xlabel(xlabel, fontsize=10, color=_FEATURE_BAR_TEXT_COLOR)
+    ax.set_yticks(range(n))
+    ax.set_yticklabels(labels, fontsize=9, color=_FEATURE_BAR_TEXT_COLOR)
+    ax.tick_params(axis="x", colors=_FEATURE_BAR_TEXT_COLOR, labelsize=8)
+    ax.invert_yaxis()
+    ax.set_ylim(n - 0.5, -0.5)
+
+    if unit_interval:
+        ax.set_xlim(0, 1.12)
+        label_threshold = 0.15
+        inside_pad = 0.01
+        outside_pad = 0.01
+    else:
+        max_val = max(values) if values else 0.0
+        ax.set_xlim(0, max(max_val * 1.15, 0.1))
+        label_threshold = max_val * 0.15
+        inside_pad = 0.005
+        outside_pad = 0.005
+
+    for spine in ax.spines.values():
+        spine.set_color(_FEATURE_BAR_TEXT_COLOR)
+
+    for bar, val in zip(bars, values):
+        y = bar.get_y() + bar.get_height() / 2
+        if val > label_threshold:
+            ax.text(
+                val - inside_pad,
+                y,
+                f"{val:.3f}",
+                ha="right",
+                va="center",
+                fontsize=8,
+                color="white",
+                fontweight="bold",
+            )
+        else:
+            ax.text(
+                val + outside_pad,
+                y,
+                f"{val:.3f}",
+                ha="left",
+                va="center",
+                fontsize=8,
+                color=_FEATURE_BAR_TEXT_COLOR,
+            )
+
+    fig.tight_layout(pad=0.5)
+    img_buf = io.BytesIO()
+    fig.savefig(img_buf, format="png", dpi=150, transparent=True)
+    img_buf.seek(0)
+    image_b64 = base64.b64encode(img_buf.read()).decode("utf-8")
+    plt.close(fig)
+    img_buf.close()
+    return image_b64
+
+
+def render_paged_feature_bars(
+    scores: Mapping[Any, Any],
+    *,
+    color: str,
+    xlabel: str,
+    page_size: int = FEATURE_BAR_PAGE_SIZE,
+    unit_interval: bool = False,
+) -> tuple[list[str], int]:
+    """Render ``{feature: score}`` as paged horizontal bar charts.
+
+    Each page holds at most ``page_size`` features (default 30). Styling matches
+    the Completeness / Outliers metric charts: ``0.3`` in per feature (min height
+    3 in), bar height ``0.7``, and the same inside/outside value-label rules.
+
+    Parameters
+    ----------
+    scores
+        Mapping of feature name to numeric score. Non-finite values are skipped.
+    color
+        Matplotlib bar color (e.g. ``#4485F4`` completeness, ``#D86470`` outliers).
+    xlabel
+        X-axis label.
+    page_size
+        Max features per page.
+    unit_interval
+        When true, use Completeness-style axis (``xlim`` 0–1.12, label threshold
+        0.15). When false, use Outliers-style axis (dynamic ``xlim``, threshold
+        ``max(values) * 0.15``).
+
+    Returns
+    -------
+    images, skipped
+        ``images`` is a list of base64-encoded PNG strings (one per page).
+        ``skipped`` is the number of non-finite / non-numeric scores dropped.
+        Empty or all-skipped input yields ``([], skipped)``.
+    """
+    if page_size <= 0:
+        raise ValueError("page_size must be a positive integer")
+
+    labels, values, skipped = _finite_feature_scores(scores)
+    if not labels:
+        return [], skipped
+
+    images: list[str] = []
+    with MATPLOTLIB_PLOT_LOCK:
+        for start in range(0, len(labels), page_size):
+            end = start + page_size
+            images.append(
+                _render_feature_bar_page(
+                    labels[start:end],
+                    values[start:end],
+                    color=color,
+                    xlabel=xlabel,
+                    unit_interval=unit_interval,
+                )
+            )
+    return images, skipped
