@@ -64,6 +64,9 @@ other scores in separate results cards.
 In stacked mode, **One series per file** retains the source boundaries.
 When you identify series by columns, choose **Continue matching series across
 files** to compare adjacent samples across sources in the selected order.
+A stacked run with only Grouped Time Series can audit CSV columns that mix
+large integer ticks and fractional values. Adding another metric to the same
+run requires those columns to be readable without rounding integer values.
 See :ref:`grouped_time_series` for timing detection and result interpretation.
 
 CLI, Python and MCP

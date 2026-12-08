@@ -43,7 +43,7 @@ class CollectionMember:
     def display_name(self):
         return self.name or Path(self.path).name
 
-    def load(self, *, stacked=False):
+    def load(self, *, stacked=False, allow_csv_integer_metadata=False):
         # Reuse the same format aliases as CLI/library calls. Import lazily to
         # avoid a dependency cycle while the metric registry is being imported.
         from aidrin.headless.runners import _normalize_file_type
@@ -52,7 +52,12 @@ class CollectionMember:
         file_type = _normalize_file_type(self.file_type, self.path)
         try:
             with using_builtin_readers():
-                frame = read_file((self.path, self.display_name, file_type, []), write_cache=False, nullable_csv=stacked)
+                frame = read_file(
+                    (self.path, self.display_name, file_type, []),
+                    write_cache=False,
+                    nullable_csv=stacked,
+                    allow_csv_integer_metadata=allow_csv_integer_metadata,
+                )
         except Exception as exc:
             logger.exception("Collection member read failed: %s", self.id)
             raise ValueError(f"{self.display_name}: unable to read a table; verify its format and dataset layout: {exc}") from exc

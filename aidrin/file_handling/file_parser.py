@@ -138,7 +138,7 @@ def _frame_cache_path(file_path):
     # name: a changed source simply misses the cache (and the old artifact is
     # later reaped) rather than risking a stale read from a coarse mtime compare.
     st = os.stat(file_path)
-    return f"{file_path}.{st.st_size}-{st.st_mtime_ns}-v3{_FRAME_CACHE_SUFFIX}"
+    return f"{file_path}.{st.st_size}-{st.st_mtime_ns}-v4{_FRAME_CACHE_SUFFIX}"
 
 
 def clear_frame_cache(file_path):
@@ -280,7 +280,8 @@ def _unpack_file_info_extras(file_info):
     return selected_keys, embedded_loader
 
 
-def read_file(file_info, columns=None, loader=None, *, write_cache=True, nullable_csv=False, sample_rows=None):
+def read_file(file_info, columns=None, loader=None, *, write_cache=True, nullable_csv=False, sample_rows=None,
+              allow_csv_integer_metadata=False):
     """
 
     Parses a given file into pandas Dataframe.
@@ -313,6 +314,9 @@ def read_file(file_info, columns=None, loader=None, *, write_cache=True, nullabl
     sample_rows: int, optional
         Return up to this many rows from a bounded reader preview, or None
         when a preview is unavailable. Never falls back to a full read.
+    allow_csv_integer_metadata: bool, optional
+        Allow nullable CSV reads to keep exact integer tokens separately from
+        mixed float columns. Use only when all consumers read that metadata.
     Returns
     ----------
     pd.Dataframe, None, or str
@@ -412,7 +416,10 @@ def read_file(file_info, columns=None, loader=None, *, write_cache=True, nullabl
             reader = reader_cls(file_path, file_upload_time_log, selected_keys=selected_keys)
         else:
             reader = reader_cls(file_path, file_upload_time_log)
-        df = reader.read(nullable=True) if nullable_csv and file_type == ".csv" else reader.read()
+        if nullable_csv and file_type == ".csv":
+            df = reader.read(nullable=True, allow_integer_metadata=allow_csv_integer_metadata)
+        else:
+            df = reader.read()
         file_upload_time_log.info("File successfully parsed!")
 
         # If a reader returns None (for example an invalid Zarr store/path or

@@ -125,7 +125,10 @@ def run_collection_metrics(files, metrics, mode="independent"):
     selection = [{"id": member.id, "name": member.display_name} for member in members]
     datasets = []
     if mode == "stacked":
-        frames = [member.load(stacked=True) for member in members]
+        # Other collection metrics consume the parsed frame directly and
+        # must reject CSV columns whose values would round together.
+        grouped_only = requests[0][0] == "grouped_time_series" and len(requests) == 1
+        frames = [member.load(stacked=True, allow_csv_integer_metadata=grouped_only) for member in members]
         datasets.append(_assess(make_collection_table(members, frames), requests))
     else:
         for member in members:

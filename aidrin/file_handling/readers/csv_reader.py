@@ -6,7 +6,12 @@ from decimal import Decimal
 import numpy as np
 import pandas as pd
 
-from aidrin.file_handling.readers.base_reader import BaseFileReader, possible_rounded_integer_columns, preserve_integer_values
+from aidrin.file_handling.readers.base_reader import (
+    BaseFileReader,
+    exact_integer_values,
+    possible_rounded_integer_columns,
+    preserve_integer_values,
+)
 
 # Delimiters a file named .csv is realistically written with.
 _DELIMITERS = ",;\t|"
@@ -16,7 +21,7 @@ _INTEGER = re.compile(r"[+-]?[0-9]+")
 
 
 class csvReader(BaseFileReader):
-    def read(self, *, nullable=False):
+    def read(self, *, nullable=False, allow_integer_metadata=False):
         delimiter = self._detect_delimiter()
         if not nullable:
             return self._read(self.file_path, delimiter)
@@ -35,12 +40,21 @@ class csvReader(BaseFileReader):
             # so only the rest need the per-value Decimal comparison below.
             shortest = frame[column].to_numpy(dtype="float64", na_value=np.nan).astype(str)
             differs = text.notna() & (text.str.strip() != shortest)
+            rounded_integers = False
             for value, token in zip(frame[column][differs], text[differs]):
                 # Compare decimal values, not binary representations: ordinary
                 # decimals such as 0.1 are valid, but rounded IDs spelled with
                 # .0 or an exponent must not become false duplicates either.
-                if Decimal(token.strip()) != Decimal(str(float(value))):
+                token = token.strip()
+                if allow_integer_metadata and _INTEGER.fullmatch(token):
+                    rounded_integers |= int(token) != float(value)
+                elif Decimal(token) != Decimal(str(float(value))):
                     raise ValueError(f"CSV column {column!r} contains values that lose numeric precision")
+            if rounded_integers:
+                exact_integer_values(frame, create=True)[column] = tuple(
+                    None if pd.isna(token) else int(token) if _INTEGER.fullmatch(token.strip()) else float(value)
+                    for token, value in zip(text, frame[column])
+                )
         # Match the ordinary reader's text dtype (object on pandas 2, str on
         # pandas 3), so CSV/text stacks with other formats remain compatible.
         for column in frame:
@@ -87,7 +101,9 @@ class csvReader(BaseFileReader):
                     values.append(int(token))
                 else:
                     values.append(parsed)
-            preserve_integer_values(frame, name, values)
+            # Full reads keep ordinary pandas dtypes. Grouped analysis reads
+            # the source integers from metadata and previews return them directly.
+            preserve_integer_values(frame, name, values, restore_dtype=nrows is not None)
         return frame
 
     def _detect_delimiter(self, sample=None):

@@ -295,9 +295,10 @@ def test_stacked_csv_preserves_large_integers_missing_masks_and_real_duplicates(
         path.write_text(content, encoding="utf-8")
         files.append(CollectionMember(name, str(path)))
         if cache == "warm":
-            # Populate the ordinary reader cache, including its float inference.
-            read_file((str(path), path.name, ".csv"))
+            # Seed a legacy rounded cache. The current reader skips caching
+            # frames that need exact integer metadata for grouped audits.
             sidecar = Path(_frame_cache_path(str(path)))
+            pd.read_csv(path).to_feather(sidecar)
             caches[sidecar] = sidecar.read_bytes()
 
     table = make_collection_table(files, [member.load(stacked=True) for member in files])

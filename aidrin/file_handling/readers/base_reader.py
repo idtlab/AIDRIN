@@ -17,12 +17,12 @@ def possible_rounded_integer_columns(frame):
             and (column.max() >= 2**53 or column.min() <= -(2**53))]
 
 
-def preserve_integer_values(frame, name, values):
+def preserve_integer_values(frame, name, values, *, restore_dtype=True):
     """Restore source integers without changing ordinary numeric columns."""
     integers = [value for value in values if type(value) is int]
     if not any(abs(value) >= 2**53 for value in integers):
         return
-    if all(value is None or type(value) is int for value in values):
+    if restore_dtype and all(value is None or type(value) is int for value in values):
         dtype = "UInt64" if max(integers) > 2**63 - 1 else "Int64"
         try:
             frame[name] = pd.array(values, dtype=dtype)

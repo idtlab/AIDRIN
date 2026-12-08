@@ -460,6 +460,9 @@ def test_integer_ticks_survive_a_fractional_series_in_same_table(tmp_path, file_
     result = run_collection_metrics(files, request, mode="stacked")
     groups = result["datasets"][0]["metrics"]["grouped_time_series"]["groups"]
     assert [(group["unique_time_count"], group["observed_duration"], group["finding_counts"]) for group in groups] == expected * 2
+    if file_type == ".csv":
+        with pytest.raises(ValueError, match="lose numeric precision"):
+            run_collection_metrics(files, [*request, {"name": "duplicity"}], mode="stacked")
 
 
 @pytest.mark.parametrize("adapter", ["api", "cli", "mcp"])
