@@ -181,7 +181,9 @@ function renderWorkspaceCollection(result) {
   let html = `<p class="mb-2 text-sm">${escapeHtml(scope)}</p>`;
   if (stacked) {
     html +=
-      '<details class="mb-2 text-sm"><summary class="cursor-pointer">Source rows in stack order</summary><ol class="list-decimal pl-5">';
+      '<details class="mb-2 text-sm"><summary class="cursor-pointer">Source rows in stack order</summary>' +
+      '<p class="mt-1 text-gray-500 dark:text-gray-400">Order decides which rows come from which file. The scores below are totals over every row, so reordering does not change them.</p>' +
+      '<ol class="list-decimal pl-5">';
     for (const source of result.datasets[0].sources) {
       const row = `${source.name} · ${source.row_count} rows starting at data row ${source.start_row + 1}`;
       html += `<li>${escapeHtml(row)}</li>`;
