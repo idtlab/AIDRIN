@@ -12,17 +12,25 @@
       <option value="independent">Analyze each file independently</option>
       <option value="stacked">Stack rows into one dataset</option>
     </select>
-    <div id="collection-file-actions" class="space-x-2" hidden>
-      <button type="button" data-select-collection-files="all" class="underline">Select all files</button>
-      <button type="button" data-select-collection-files="none" class="underline">Deselect all files</button>
+    <div id="collection-file-actions" class="space-x-3" hidden>
+      <button type="button" data-select-collection-files="all" class="text-sm font-medium text-blue-600 dark:text-blue-400 hover:underline">Select all files</button>
+      <button type="button" data-select-collection-files="none" class="text-sm font-medium text-blue-600 dark:text-blue-400 hover:underline">Deselect all files</button>
     </div>
     <div id="collection-file-list" class="mt-2 max-h-48 space-y-1 overflow-auto">
       {% for file in local_workspace_files %}
       <div class="flex items-center gap-2" data-collection-file>
         <label class="flex-1 break-all"><input type="checkbox" name="collection_file_id" value="{{ file.id }}" checked> {{ file.name }}</label>
         <input type="hidden" name="collection_file_order" value="{{ file.id }}">
-        <button type="button" class="rounded border px-2" data-move-file="-1" aria-label="Move {{ file.name }} up">↑</button>
-        <button type="button" class="rounded border px-2" data-move-file="1" aria-label="Move {{ file.name }} down">↓</button>
+        {# border-solid is required: theme.css resets `button { border: none }` and Tailwind
+           preflight is off, so the `border` utility alone sets a width with no style. #}
+        <button type="button" data-move-file="-1" aria-label="Move {{ file.name }} up"
+                class="inline-flex items-center rounded-lg border border-solid border-gray-300 px-1.5 py-1 text-gray-500 hover:bg-gray-100 dark:border-gray-600 dark:text-gray-400 dark:hover:bg-gray-700">
+          <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M4.5 15.75l7.5-7.5 7.5 7.5"/></svg>
+        </button>
+        <button type="button" data-move-file="1" aria-label="Move {{ file.name }} down"
+                class="inline-flex items-center rounded-lg border border-solid border-gray-300 px-1.5 py-1 text-gray-500 hover:bg-gray-100 dark:border-gray-600 dark:text-gray-400 dark:hover:bg-gray-700">
+          <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M19.5 8.25l-7.5 7.5-7.5-7.5"/></svg>
+        </button>
       </div>
       {% endfor %}
     </div>

@@ -25,7 +25,8 @@
         <details class="relative min-w-0">
           <summary class="cursor-pointer truncate rounded-lg px-2 py-1" aria-label="Active file: {{ uploaded_file_name }}">{{ uploaded_file_name }}</summary>
           <div class="absolute left-0 top-full mt-1 w-64 max-w-[80vw] rounded-lg border border-gray-200 bg-[var(--secondaryColor)] p-2 shadow-lg dark:border-gray-700">
-            <input type="search" placeholder="Filter files" aria-label="Filter workspace files" class="mb-1 w-full"
+            <input type="search" placeholder="Filter files" aria-label="Filter workspace files"
+                   class="mb-1 w-full rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm text-gray-900 dark:border-gray-600 dark:bg-gray-800 dark:text-white"
                    oninput="filterWorkspaceFiles(this)">
             <form method="post" action="{{ url_for('core.inspector') }}" class="max-h-60 overflow-auto">
               {% for file in workspace_files %}
