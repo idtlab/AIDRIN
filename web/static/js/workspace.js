@@ -132,6 +132,10 @@ function syncCollectionSelection() {
     const checkbox = row.querySelector('input[type="checkbox"]');
     checkbox.disabled = scope !== "selected";
     checkbox.hidden = checkbox.disabled;
+    // The input itself is invisible under .material-checkbox; the mark beside it
+    // is what the user sees, and `.checkmark`'s display beats the hidden attribute.
+    const checkmark = row.querySelector(".checkmark");
+    checkmark.style.display = checkbox.disabled ? "none" : "";
     row.querySelector('input[type="hidden"]').disabled = scope !== "all";
     for (const button of row.querySelectorAll("[data-move-file]")) {
       button.hidden = mode !== "stacked";
