@@ -430,3 +430,15 @@ def test_stacked_csv_and_excel_text_missing_values_keep_duplicate_identity(tmp_p
         assert dataset["status"] == "ok"
         assert dataset["metrics"]["duplicity"]["Duplicity scores"]["Overall duplicity of the dataset"] == .5
         assert dataset["metrics"]["completeness"]["Completeness scores"] == {"x": pytest.approx(2 / 3)}
+
+
+@pytest.mark.parametrize("config, message", [
+    ({"name": "run", "files": [{"id": "a", "path": "data.csv"}], "metrics": [{"name": "duplicity"}]}, "does not accept: name"),
+    ({"files": [{"id": "a", "path": "data.csv"}], "modes": "stacked", "metrics": [{"name": "duplicity"}]}, "does not accept: modes"),
+    ({"files": [{"id": "a", "path": "data.csv"}]}, "must include metrics"),
+])
+def test_collection_config_rejects_unknown_and_missing_keys(tmp_path, config, message):
+    manifest = tmp_path / "collection.json"
+    manifest.write_text(json.dumps(config))
+    with pytest.raises(ValueError, match=message):
+        load_collection_config(manifest)

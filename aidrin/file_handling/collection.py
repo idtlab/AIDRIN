@@ -92,6 +92,13 @@ def load_collection_config(path):
     if not isinstance(config, dict):
         raise ValueError("Collection configuration must be a JSON object")
     config = dict(config)
+    # The result is splatted into run_collection_metrics, so an unknown key
+    # would surface as a TypeError naming an internal function. Name the key.
+    unknown = sorted(set(config) - {"files", "metrics", "mode"})
+    if unknown:
+        raise ValueError(f"Collection configuration does not accept: {', '.join(unknown)}")
+    if "metrics" not in config:
+        raise ValueError("Collection configuration must include metrics")
     files = config.get("files")
     members = normalize_members(files)
     config["files"] = [CollectionMember(
