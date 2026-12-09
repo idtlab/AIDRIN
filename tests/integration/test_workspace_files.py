@@ -366,3 +366,26 @@ def test_individual_globus_load_has_identity_and_rejects_stale_summary_writes(cl
     assert client.post("/globus/cache-summary", json={"wrong": True}, headers=original).status_code == 409
     assert client.get("/cached-result/data_quality", headers=original).status_code == 409
     assert "globus_summary:endpoint:/remote/b.csv" not in app.TEMP_RESULTS_CACHE
+
+
+def test_unreachable_inventory_path_is_stale_not_a_server_error(client):
+    """check_inspector_file runs before every request: a rejected inventory
+    path must return the 409 "reload" answer, never a 500."""
+    import json
+
+    assert upload(client, ("a.csv", b"x,y\n1,2\n")).status_code == 302
+    with client.session_transaction() as session:
+        manifest = session["collection_manifest"]
+        file_id = session["active_workspace_file_id"]
+
+    # The manifest still resolves, but an entry now points outside UPLOAD_FOLDER,
+    # so confine_to_upload_folder rejects it and workspace_files() raises.
+    with open(manifest, encoding="utf-8") as handle:
+        entries = json.load(handle)
+    entries[0]["path"] = "/etc/hosts"
+    with open(manifest, "w", encoding="utf-8") as handle:
+        json.dump(entries, handle)
+
+    response = client.get("/workspace/summary", headers={"X-AIDRIN-Workspace-File": file_id})
+    assert response.status_code == 409
+    assert response.headers["X-AIDRIN-Workspace-Stale"] == "1"
