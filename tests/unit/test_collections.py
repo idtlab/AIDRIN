@@ -155,7 +155,9 @@ def test_collection_preserves_plot_named_scores_and_emits_strict_json(tmp_path, 
     scores = result["datasets"][0]["metrics"]
     assert scores["completeness"]["Completeness scores"] == {"plot_id": 1.0, "missing": 0.0}
     assert scores["outliers"]["Outlier scores"]["plot_id"] == .2
-    assert scores["outliers"]["Outlier scores"]["missing"] is None
+    # An all-empty numerical column has no outlier score; it is listed separately.
+    assert "missing" not in scores["outliers"]["Outlier scores"]
+    assert scores["outliers"]["Columns without values"] == ["missing"]
     assert not any(key.endswith(" Visualization") for metric in scores.values() for key in metric)
     json.dumps(result, allow_nan=False)
 
