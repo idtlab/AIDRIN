@@ -3,6 +3,9 @@
 CLI Usage
 =========
 
+For explicit multi-file selection and independent or stacked table analysis,
+see the :ref:`file_collections` pilot and its ``aidrin collection`` command.
+
 Quick Start
 -----------
 
@@ -593,6 +596,29 @@ silent built-in reader miss.
 **ROOT note:** AIDRIN's built-in ``rootReader`` is still a stub. Until a real ROOT reader
 ships, use a custom loader with ``uproot`` (install it yourself). See
 ``examples/custom_loaders/root_ttree_loader.py``.
+
+Exit codes
+~~~~~~~~~~
+
+``run``, the bare metric form, ``batch``, ``summarize`` and ``data-quality`` exit
+**1** when the run fails, so scripts and CI can check the exit code. A failed
+local run still prints its JSON (with ``Error`` and ``ErrorType`` keys) to stdout,
+and to the ``-o`` file if given, and also writes ``Error: <ErrorType>: <message>``
+to stderr. A failed ``aidrin remote`` run writes only the stderr line: it leaves
+stdout empty and does not create the ``-o`` file (see :doc:`remote`).
+In summary mode (``data-quality`` without ``--detail``, ``summarize --summary``)
+the error JSON is printed instead of the summary.
+
+Two kinds of result exit **0**:
+
+- A metric that cannot score the input returns a plain ``{"Error": ...}`` with no
+  ``ErrorType`` (for example, "No numerical features found in the dataset"). That
+  is a valid answer, not a failed run.
+- In ``batch``, a failure inside one metric shows up under that metric's key in
+  the JSON; the batch itself still succeeds. A ``batch`` exits 1 only when the
+  whole run fails.
+
+Bad arguments exit **2**.
 
 ----
 
