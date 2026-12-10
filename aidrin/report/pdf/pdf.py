@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import re
 from datetime import datetime, timezone
 from html import escape
@@ -68,7 +69,24 @@ class FootnoteRegistry:
         ]
 
 
+def _finite_or_none(value: Any) -> float | None:
+    """Return *value* as a float, or ``None`` when it is missing or not finite.
+
+    Metrics can legitimately report NaN/Inf (e.g. an outlier score over a column
+    with no values). ``round()``/``int()`` raise on those, and ``format`` prints
+    a literal "nan", so every display helper coerces through this first.
+    """
+    if value is None:
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return number if math.isfinite(number) else None
+
+
 def _status_label(score: float | None) -> str:
+    score = _finite_or_none(score)
     if score is None:
         return "unknown"
     if score >= 0.9:
@@ -79,21 +97,17 @@ def _status_label(score: float | None) -> str:
 
 
 def fmt_pct(value: float | None, decimals: int = 2) -> str:
-    if value is None:
+    number = _finite_or_none(value)
+    if number is None:
         return "N/A"
-    try:
-        return f"{float(value) * 100:.{decimals}f}%"
-    except (TypeError, ValueError):
-        return "N/A"
+    return f"{number * 100:.{decimals}f}%"
 
 
 def fmt_num(value: float | None, decimals: int = 2) -> str:
-    if value is None:
+    number = _finite_or_none(value)
+    if number is None:
         return "N/A"
-    try:
-        return f"{float(value):.{decimals}f}"
-    except (TypeError, ValueError):
-        return "N/A"
+    return f"{number:.{decimals}f}"
 
 
 def fmt_bytes(value: int | float | None) -> str:
@@ -197,7 +211,8 @@ def _kpi_tiles(section: dict) -> list[dict]:
             display = f"{fmt_num(kpi['raw_mean'])} risk"
         elif kpi_id == "phi_exposure" and kpi.get("columns_flagged") is not None:
             display = "None" if kpi["columns_flagged"] == 0 else f"{kpi['columns_flagged']} col(s)"
-        width = 0 if value is None else max(0, min(100, round(float(value) * 100)))
+        finite_value = _finite_or_none(value)
+        width = 0 if finite_value is None else max(0, min(100, round(finite_value * 100)))
         tiles.append(
             {
                 "id": kpi_id,
@@ -266,12 +281,14 @@ def _prepare_data_quality(dq: dict) -> dict:
             }
         )
     scope = (dq.get("auto_selection") or {}).get("selection_criteria", {}).get("analysis_scope", {})
+    outliers_note = ((dq.get("details") or {}).get("outliers") or {}).get("note")
     return {
         "grade": dq.get("grade"),
         "grade_status": dq.get("grade_status"),
         "kpis": _kpi_tiles(dq),
         "auto_selection": scope,
         "needs_attention": blocks,
+        "note": outliers_note,
         "empty_message": "No data quality issues detected — all features complete, no duplicates, no outliers.",
     }
 

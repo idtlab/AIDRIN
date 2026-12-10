@@ -5,6 +5,7 @@ import unittest
 from web.readiness.pdf_details import (
     _fmt_compact_num,
     build_pdf_section_details,
+    prepare_data_quality_details,
     prepare_fairness_details,
     prepare_fair_compliance_details,
     prepare_governance_details,
@@ -173,6 +174,27 @@ class TestReadinessPdfDetails(unittest.TestCase):
             set(result.keys()),
             {"overview", "data_quality", "impact", "fairness", "governance"},
         )
+
+    def test_prepare_data_quality_details_includes_outliers_skip_note(self):
+        note = "Skipped 1 empty numerical column with no values (empty); it has no outlier score."
+        details = prepare_data_quality_details(
+            {
+                "details": {
+                    "outliers": {
+                        "visualization": "abc123",
+                        "note": note,
+                        "columns_without_values": ["empty"],
+                    }
+                }
+            },
+            None,
+        )
+        self.assertIsNotNone(details)
+        notes = [b["text"] for b in details["blocks"] if b["type"] == "note"]
+        self.assertIn(note, notes)
+        charts = [b for b in details["blocks"] if b["type"] == "chart_wide"]
+        self.assertEqual(len(charts), 1)
+        self.assertEqual(charts[0]["title"], "Outliers by feature")
 
     def test_prepare_fair_compliance_details_skips_principles_and_chart(self):
         details = prepare_fair_compliance_details(

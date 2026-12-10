@@ -250,10 +250,13 @@ def prepare_data_quality_details(section: dict, viz: dict[str, Any] | None) -> d
         blocks.append(_chart_wide("Completeness by feature", compl_b64))
     elif (det.get("completeness") or {}).get("error"):
         blocks.append(_note(f"Completeness: {det['completeness']['error']}"))
+    outliers_det = det.get("outliers") or {}
     if out_b64:
         blocks.append(_chart_wide("Outliers by feature", out_b64))
-    elif (det.get("outliers") or {}).get("error"):
-        blocks.append(_note(f"Outliers: {det['outliers']['error']}"))
+    elif outliers_det.get("error"):
+        blocks.append(_note(f"Outliers: {outliers_det['error']}"))
+    if outliers_det.get("note"):
+        blocks.append(_note(outliers_det["note"]))
     return _section_blocks(blocks, "Detailed charts")
 
 

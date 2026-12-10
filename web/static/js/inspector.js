@@ -7318,6 +7318,11 @@ function renderReadinessDataQuality(container, dq) {
   });
   html += "</div>";
 
+  const outliersNote = (dq.details || {}).outliers?.note;
+  if (outliersNote) {
+    html += `<p class="text-sm text-gray-500 dark:text-gray-400 mb-4">${escapeHtml(outliersNote)}</p>`;
+  }
+
   // --- Needs attention ---
   const na = dq.needs_attention || {};
   const incomplete = na.incomplete_features || [];
@@ -7422,6 +7427,9 @@ function renderReadinessDataQuality(container, dq) {
         "outliers",
         "Outliers by feature",
       );
+    }
+    if (det.outliers.note) {
+      detailsInner += `<p class="text-sm text-gray-500 dark:text-gray-400 mb-4">${escapeHtml(det.outliers.note)}</p>`;
     }
   }
 
