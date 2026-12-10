@@ -34,7 +34,7 @@ def temporal_completeness(self: Task, timestamp_column, frequency, file_info):
         logger.info("Temporal Completeness task started")
         df = read_file(file_info)
         if timestamp_column not in df.columns:
-            return {"Error": f"Column not found: {timestamp_column!r}"}
+            return {"Error": f"Column not found: {timestamp_column!r}", "ErrorType": "Validation Error"}
         series = df[timestamp_column].dropna()
         if series.empty:
             return {"Error": "No non-null timestamps in column"}
@@ -51,12 +51,12 @@ def temporal_completeness(self: Task, timestamp_column, frequency, file_info):
                 f"This metric expects datetime values (e.g. '2024-01-15'). "
                 f"If the column holds Unix epoch timestamps, convert it to datetime "
                 f"first (e.g. pd.to_datetime(col, unit='s'))."
-            )}
+            ), "ErrorType": "Validation Error"}
         else:
             try:
                 timestamps = pd.to_datetime(series, errors="raise")
-            except Exception as exc:
-                return {"Error": f"Could not parse {timestamp_column!r} as datetime: {exc}"}
+            except (ValueError, TypeError) as exc:
+                return {"Error": f"Could not parse {timestamp_column!r} as datetime: {exc}", "ErrorType": "Validation Error"}
         # Compute completeness arithmetically instead of materializing the full
         # set of expected intervals — that explodes for fine frequencies over
         # long spans (microseconds over an hour = billions of points) and hangs.
@@ -69,9 +69,9 @@ def temporal_completeness(self: Task, timestamp_column, frequency, file_info):
         try:
             offset = to_offset(frequency)
         except (ValueError, TypeError) as exc:
-            return {"Error": f"Invalid frequency {frequency!r}: {exc}"}
-        if offset is None:
-            return {"Error": f"Invalid frequency {frequency!r}."}
+            return {"Error": f"Invalid frequency {frequency!r}: {exc}", "ErrorType": "Validation Error"}
+        if offset is None or offset.n <= 0:
+            return {"Error": f"Invalid frequency {frequency!r}.", "ErrorType": "Validation Error"}
 
         try:
             step_ns = offset.nanos          # fixed-length offset (s, min, h, D, ms, …)
@@ -96,7 +96,7 @@ def temporal_completeness(self: Task, timestamp_column, frequency, file_info):
             try:
                 periods = timestamps.dt.to_period(palias)
             except (ValueError, TypeError) as exc:
-                return {"Error": f"Invalid frequency {frequency!r}: {exc}"}
+                return {"Error": f"Invalid frequency {frequency!r}: {exc}", "ErrorType": "Validation Error"}
             grid = pd.period_range(periods.min(), periods.max(), freq=palias)
             expected_count = len(grid)
             present_buckets = set(periods)

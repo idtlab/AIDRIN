@@ -16,6 +16,10 @@ All notable changes to AIDRIN are documented here. This project loosely follows
   input) and a per-metric error inside `batch` still exit 0. Scripts that
   relied on the old always-0 exit code need updating.
 
+- **Metric validation failures exit 1** (#345). Invalid columns and other bad
+  inputs to the affected metrics now carry `ErrorType`. Metrics that cannot
+  score valid input still return a plain error and exit 0.
+
 ## [2026.11.1] - 2026-11-13
 
 ### Added

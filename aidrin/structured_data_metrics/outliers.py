@@ -149,7 +149,7 @@ def outliers(self: Task, file_info, include_visualization=True):
 
         except Exception as e:
             logger.error("Outlier detection failed: %s", e)
-            return {"Error": f"Outlier detection failed: {str(e)}"}
+            return {"Error": f"Outlier detection failed: {str(e)}", "ErrorType": "Processing Error"}
 
     except SoftTimeLimitExceeded:
         logger.error("Outliers task timed out")

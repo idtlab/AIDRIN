@@ -609,6 +609,9 @@ stdout empty and does not create the ``-o`` file (see :doc:`remote`).
 In summary mode (``data-quality`` without ``--detail``, ``summarize --summary``)
 the error JSON is printed instead of the summary.
 
+For example, a column name that is missing from the dataset or an invalid
+coverage threshold is a validation error and exits **1**.
+
 Two kinds of result exit **0**:
 
 - A metric that cannot score the input returns a plain ``{"Error": ...}`` with no
