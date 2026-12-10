@@ -778,6 +778,10 @@ class hdf5Reader(BaseFileReader):
             with open_hdf_store(self.file_path) as store:
                 keys = list(store.keys())
                 if not keys:
+                    # A plain PyTables file carries PYTABLES_FORMAT_VERSION too
+                    # and holds no pandas frames, so returning None here lets
+                    # read() walk its datasets. Every branch below is a frame
+                    # pandas did decode, and none of those may reach that walk.
                     self.logger.warning(
                         "Pandas HDFStore contains no frames: %s", self.file_path
                     )
@@ -795,15 +799,15 @@ class hdf5Reader(BaseFileReader):
         if isinstance(df, pd.Series):
             df = df.to_frame()
         if not isinstance(df, pd.DataFrame):
-            self.logger.warning(
-                "Pandas HDFStore frame has unsupported type %s", type(df).__name__
+            raise ValueError(
+                f"Pandas HDFStore '{self.file_path}' holds an unsupported frame "
+                f"type {type(df).__name__}"
             )
-            return None
 
         df = self._decode_bytes(df)
         df.columns = [str(col) for col in df.columns]
         if df.empty:
-            return None
+            raise ValueError(f"Pandas HDFStore '{self.file_path}' holds an empty frame")
         return df
 
     def read(self):
