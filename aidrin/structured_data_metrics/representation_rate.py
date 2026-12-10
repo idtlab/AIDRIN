@@ -32,14 +32,17 @@ def calculate_representation_rate(self: Task, columns, file_info):
     dict
         Keys of the form
         ``"Column: '<col>', Probability ratio for '<a>' to '<b>'"``
-        mapped to their float ratio values, or ``{"Error": str}`` on failure.
+        mapped to their float ratio values, or an error dictionary on failure.
     """
     logger.info("Representation Rate task started: %d columns", len(columns))
-    dataframe = read_file(file_info)
     representation_rate_info = {}
     processed_keys = set()  # Using a set to track processed pairs
     x_tick_keys = []
     try:
+        dataframe = read_file(file_info)
+        missing = [column for column in columns if column not in dataframe.columns]
+        if missing:
+            return {"Error": f"Columns not found in dataset: {missing}", "ErrorType": "Validation Error"}
         for column in columns:
             # Drop rows with NaN values
             column_series = dataframe[column].dropna()
@@ -71,7 +74,7 @@ def calculate_representation_rate(self: Task, columns, file_info):
         raise Exception("Representation Rate task timed out.")
     except Exception as e:
         logger.error("Representation Rate task failed: %s", e)
-        return {"Error": f"Error calculating representation rate: {str(e)}"}
+        return {"Error": f"Error calculating representation rate: {str(e)}", "ErrorType": "Processing Error"}
 
 
 @shared_task(bind=True, ignore_result=False)
@@ -92,16 +95,20 @@ def create_representation_rate_vis(self: Task, columns, file_info):
     Returns
     -------
     str
-        Base64-encoded PNG image, or ``{"Error": str}`` on failure.
+        Base64-encoded PNG image, or an error dictionary if no chart can be produced.
     """
     logger.info("Representation Rate visualization task started")
-    dataframe = read_file(file_info)
     try:
+        dataframe = read_file(file_info)
+        missing = [column for column in columns if column not in dataframe.columns]
+        if missing:
+            return {"Error": f"Columns not found in dataset: {missing}", "ErrorType": "Validation Error"}
         for column in columns:
             # Drop rows with NaN values
             column_series = dataframe[column].dropna()
-            len(column_series)
             value_counts = column_series.value_counts(normalize=True)
+            if value_counts.empty:
+                continue
 
             # Proportions as percentages
             proportions = value_counts.sort_values(ascending=True)
@@ -159,9 +166,10 @@ def create_representation_rate_vis(self: Task, columns, file_info):
 
             logger.info("Representation Rate visualization task completed")
             return img_base64
+        return {"Error": "No values found in the selected columns."}
     except SoftTimeLimitExceeded:
         logger.error("Representation Rate visualization task timed out")
         raise Exception("Representation Rate Vis task timed out.")
     except Exception as e:
         logger.error("Representation Rate visualization task failed: %s", e)
-        return {"Error": f"Error calculating representation rate: {str(e)}"}
+        return {"Error": f"Error calculating representation rate: {str(e)}", "ErrorType": "Processing Error"}

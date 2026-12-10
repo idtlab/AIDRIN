@@ -26,11 +26,11 @@ def conditional_demographic_disparity(self: Task, target, sensitive, accepted_va
             return {"Error": "Target and sensitive columns cannot be empty"}
 
         if len(target) != len(sensitive):
-            return {"Error": "Target and sensitive columns must have the same length"}
+            return {"Error": "Target and sensitive columns must have the same length", "ErrorType": "Validation Error"}
 
         # Check if accepted_value exists in target data
         if accepted_value not in target:
-            return {"Error": f"Accepted value '{accepted_value}' not found in target column"}
+            return {"Error": f"Accepted value '{accepted_value}' not found in target column", "ErrorType": "Validation Error"}
 
         accepted_value = type(target[0])(
             accepted_value

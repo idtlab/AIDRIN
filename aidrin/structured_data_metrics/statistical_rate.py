@@ -25,6 +25,9 @@ def calculate_statistical_rates(
     try:
         logger.info("Statistical Rate task started: target=%r, sensitive=%r", y_true_column, sensitive_attribute_column)
         dataframe = read_file(file_info)
+        missing = [column for column in (y_true_column, sensitive_attribute_column) if column not in dataframe.columns]
+        if missing:
+            return {"Error": f"Columns not found in dataset: {missing}", "ErrorType": "Validation Error"}
         # Drop rows with NaN values in the specified columns
         dataframe_cleaned = dataframe.dropna(
             subset=[y_true_column, sensitive_attribute_column]
@@ -163,4 +166,4 @@ def calculate_statistical_rates(
         raise Exception("Statistical Rate task timed out.")
     except Exception as e:
         logger.error("Statistical Rate task failed: %s", e)
-        return {"Error": str(e)}
+        return {"Error": str(e), "ErrorType": "Processing Error"}

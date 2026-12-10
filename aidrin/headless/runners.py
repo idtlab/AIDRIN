@@ -295,7 +295,7 @@ def run_feature_relevance(
 
     feature_plot = _call_task(plot_features, correlations, target_column)
     if feature_plot is None:
-        return {"Error": "Visualization generation failed"}
+        return {"Error": "Visualization generation failed", "ErrorType": "Processing Error"}
 
     return {
         "Pearson Correlation to Target": correlations,

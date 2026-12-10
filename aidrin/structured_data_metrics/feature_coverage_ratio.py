@@ -32,7 +32,7 @@ def feature_coverage_ratio(self: Task, threshold, file_info):
         if len(df) == 0 or len(df.columns) == 0:
             return {"Error": "Dataset is empty"}
         if not (0.0 <= threshold <= 1.0):
-            return {"Error": f"threshold must be in [0, 1], got {threshold}"}
+            return {"Error": f"threshold must be in [0, 1], got {threshold}", "ErrorType": "Validation Error"}
         non_null_rates = df.notnull().mean()
         # Inclusive >=: threshold=1.0 correctly counts fully-complete features
         # (the strict > previously made threshold=1.0 unreachable).
