@@ -47,6 +47,72 @@ grids are not auto-flattened — select 1D (or a single 2D) arrays only. Unsure 
 file is really one table? Run ``aidrin inventory <file>`` first — see :ref:`cli_inventory`. See
 :ref:`cli_installation` to install Zarr support.
 
+.. _cli_pdc:
+
+PDC (Proactive Data Containers)
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+`PDC <https://github.com/hpc-io/pdc>`_ is a high-performance, object-centric data management
+framework that supports flexible, scalable and efficient data movement across diverse memory and
+storage systems. Its data lives in objects on a running PDC server rather than in files, so AIDRIN
+reads it through a small JSON descriptor with the ``.pdc`` extension that names those objects:
+
+.. code-block:: json
+
+   {
+       "objects": ["age", "income", "score"],
+       "container": "census",
+       "pdc_tmpdir": "/path/to/pdc_tmp"
+   }
+
+``objects`` is required. ``container`` is optional and only checked for existence.
+``pdc_tmpdir`` is the directory holding the server's ``server.cfg``, which ``pdc_server`` writes
+there when it starts (it is the ``PDC_TMPDIR`` the server was started with, so you do not create
+the file yourself); a relative path is resolved against the descriptor's directory, and
+when it is omitted the ``PDC_TMPDIR`` environment variable is used, falling back to PDC's own
+default ``./pdc_tmp``. AIDRIN checks for a reachable server there before connecting and reports
+an error if there is none. PDC does not support Windows.
+
+AIDRIN reads the objects with `PDCpy <https://github.com/hpc-io/PDCpy>`_, PDC's official Python
+interface. PDCpy compiles against your PDC installation, so install it with ``PDC_DIR`` and
+``MERCURY_DIR`` set and PDC's ``lib`` directory on ``LD_LIBRARY_PATH``. Objects become columns
+under the same rules as Zarr: one object of up to 2 dimensions, or 1D objects of equal length.
+Use ``--selected-keys`` to choose objects from the descriptor.
+
+.. code-block:: bash
+
+   export PDC_DIR=/path/to/pdc/install MERCURY_DIR=/path/to/mercury/install
+   export LD_LIBRARY_PATH=$PDC_DIR/lib:$MERCURY_DIR/lib:$LD_LIBRARY_PATH
+   pip install PDCpy
+   aidrin inventory /path/to/census.pdc
+   aidrin data-quality /path/to/census.pdc --selected-keys age,income
+
+To try it on the bundled adult dataset, start a PDC server, load the dataset's numeric columns
+into it, then read them back through the ``adult.pdc`` descriptor next to the script. The
+``pdc_server`` binary comes with your PDC build (see the build instructions in the
+`PDC repository <https://github.com/hpc-io/pdc>`_). Start it in its own terminal and leave it
+running, using the same ``PDC_TMPDIR`` in both terminals:
+
+.. code-block:: bash
+
+   # Terminal 1: start the server (it writes server.cfg into PDC_TMPDIR)
+   export PDC_TMPDIR=/path/to/pdc_tmp
+   mpiexec -n 1 $PDC_DIR/bin/pdc_server
+
+   # Terminal 2: load the sample and run AIDRIN against it
+   export PDC_TMPDIR=/path/to/pdc_tmp
+   python examples/sample_data/pdc/load_adult.py
+   aidrin data-quality examples/sample_data/pdc/adult.pdc
+
+PDC's own log output goes to stderr, limited to warnings and errors; set ``PDC_DEBUG=1`` to see
+its full INFO logging as well.
+
+``.pdc`` descriptors are CLI/library only; local web upload does not offer them. Only one PDC
+client can run per host at a time unless it is launched with MPI (each non-MPI client binds port
+8000), so do not read from PDC in two AIDRIN processes on the same machine at once. If your own
+Python code initializes PDCpy before calling AIDRIN, AIDRIN refuses to read through that
+connection, since PDCpy cannot report which server it is connected to; let AIDRIN connect instead.
+
 ----
 
 Sample Dataset
@@ -145,15 +211,17 @@ and cardinality. Useful for deciding which columns to feed to other metrics.
 ~~~~~~~~~~~~~~~~~~~~
 
 Classifies an HDF5 (``.h5``), ROOT (``.root``) or Zarr (``.zarr``) file's on-disk layout and
-lists its datasets/arrays/trees, without reading the file as a table. Every other supported
-format (CSV, Parquet, Excel, JSON, NumPy) is always read as a single table and has no
-ambiguous layout to vet, so ``inventory`` only applies to HDF5/ROOT/Zarr.
+lists its datasets/arrays/trees, without reading the file as a table. For a PDC descriptor
+(``.pdc``, see :ref:`cli_pdc`) it lists the shape and type of each object the descriptor names.
+Every other supported format (CSV, Parquet, Excel, JSON, NumPy) is always read as a single table
+and has no ambiguous layout to vet, so ``inventory`` only applies to HDF5/ROOT/Zarr/PDC.
 
 .. code-block:: bash
 
    aidrin inventory /path/to/file.h5
    aidrin inventory /path/to/file.root
    aidrin inventory /path/to/store.zarr
+   aidrin inventory /path/to/census.pdc
 
    # Write the JSON report to a file (in addition to stdout)
    aidrin inventory /path/to/file.h5 -o /path/to/reports/inventory.json
