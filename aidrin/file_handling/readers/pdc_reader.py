@@ -210,6 +210,25 @@ def configure_pdc_logging(pdc):
         set_log_level(_LOG_LEVEL_WARNING)
 
 
+def _check_existing_connection(requested: str, source: str) -> None:
+    """Refuse to reuse a PDCpy connection made before AIDRIN unless it is the requested server.
+
+    PDCpy cannot report which server it is attached to, so the only evidence is
+    ``PDC_TMPDIR``, which the PDC client reads at init to find ``server.cfg``.
+    """
+    if not os.environ.get("PDC_TMPDIR"):
+        raise PDCError(
+            "PDC was already initialized in this process before AIDRIN connected, and PDC_TMPDIR is not set, "
+            "so AIDRIN cannot tell which server it is using. Set PDC_TMPDIR to that server's directory."
+        )
+    connected, _ = resolve_tmpdir(None)
+    if requested != connected:
+        raise PDCError(
+            f"PDC was already initialized in this process for the server in '{connected}' (PDC_TMPDIR); "
+            f"cannot read from '{requested}' (from {source})."
+        )
+
+
 class PDCClient:
     """Process-wide PDC connection through PDCpy.
 
@@ -238,15 +257,27 @@ class PDCClient:
                 return cls._instance
 
             pdc = _require_pdcpy()
-            if not pdc.ready():
+            if pdc.ready():
+                _check_existing_connection(requested, source)
+            else:
                 check_server(requested, source=source)
                 # The client library reads PDC_TMPDIR at init to find server.cfg.
+                # Restore the caller's value afterwards so this descriptor does not
+                # become the default server for later reads; the instance keeps
+                # the active directory and the check above rejects a mismatch.
+                previous = os.environ.get("PDC_TMPDIR")
                 os.environ["PDC_TMPDIR"] = requested
-                configure_pdc_logging(pdc)
                 try:
-                    pdc.init()
-                except pdc.PDCError as exc:
-                    raise PDCError(f"Could not connect to a PDC server: {exc}") from exc
+                    configure_pdc_logging(pdc)
+                    try:
+                        pdc.init()
+                    except pdc.PDCError as exc:
+                        raise PDCError(f"Could not connect to a PDC server: {exc}") from exc
+                finally:
+                    if previous is None:
+                        os.environ.pop("PDC_TMPDIR", None)
+                    else:
+                        os.environ["PDC_TMPDIR"] = previous
             cls._instance = cls(pdc, requested)
             return cls._instance
 

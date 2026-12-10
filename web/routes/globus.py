@@ -425,6 +425,12 @@ def submit():
 
     if not all([endpoint_id, file_path, file_type, metric_name]):
         return jsonify({"error": "Missing required fields: endpoint_id, file_path, file_type, metric_name"}), 400
+    from aidrin.file_handling.file_parser import GLOBUS_FILE_TYPES
+
+    # The worker dispatches on file_type through READER_MAP, which also holds
+    # readers that are CLI/library only (e.g. .pdc, which contacts a PDC server).
+    if file_type not in {allowed for allowed, _ in GLOBUS_FILE_TYPES}:
+        return jsonify({"error": f"Unsupported file type: {file_type}"}), 400
     if not isinstance(params, dict):
         return jsonify({"error": "params must be a JSON object"}), 400
     if metric_name == "workspace_directory":

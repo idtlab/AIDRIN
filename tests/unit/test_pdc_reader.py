@@ -241,7 +241,8 @@ def _fake_pdcpy(ready=False):
     """A stand-in for the PDCpy ``pdc`` module."""
     fake = types.SimpleNamespace(PDCError=type("PDCError", (Exception,), {}))
     fake.ready = mock.Mock(return_value=ready)
-    fake.init = mock.Mock()
+    fake.init = mock.Mock(side_effect=lambda: fake.init_env.append(os.environ.get("PDC_TMPDIR")))
+    fake.init_env = []
     fake.main = types.SimpleNamespace(__file__="/nonexistent/pdc_main.so")
     return fake
 
@@ -307,7 +308,8 @@ class TestPDCClient(unittest.TestCase):
             client = pdc_reader.PDCClient.get()
         fake.init.assert_called_once()
         self.assertEqual(client.tmpdir, os.path.abspath("pdc_tmp"))
-        self.assertEqual(os.environ["PDC_TMPDIR"], client.tmpdir)
+        self.assertEqual(fake.init_env, [client.tmpdir])
+        self.assertNotIn("PDC_TMPDIR", os.environ)
 
     def test_init_once_with_tmpdir(self):
         fake = _fake_pdcpy()
@@ -317,38 +319,86 @@ class TestPDCClient(unittest.TestCase):
             second = pdc_reader.PDCClient.get(tmp)
         self.assertIs(first, second)
         fake.init.assert_called_once()
-        self.assertEqual(os.environ["PDC_TMPDIR"], tmp)
+        self.assertEqual(fake.init_env, [tmp])
+        self.assertNotIn("PDC_TMPDIR", os.environ)
+
+    def _connect(self):
+        """Connect the fake PDCpy without a real server.cfg, as AIDRIN would."""
+        fake = _fake_pdcpy()
+        patches = [mock.patch.object(pdc_reader, "_require_pdcpy", return_value=fake), mock.patch.object(pdc_reader, "check_server")]
+        for patch in patches:
+            patch.start()
+            self.addCleanup(patch.stop)
+        return fake
 
     def test_second_server_refused(self):
-        fake = _fake_pdcpy(ready=True)
-        with mock.patch.object(pdc_reader, "_require_pdcpy", return_value=fake):
-            pdc_reader.PDCClient.get("/srv/a")
-            with self.assertRaisesRegex(PDCError, "already connected"):
-                pdc_reader.PDCClient.get("/srv/b")
-        fake.init.assert_not_called()
+        fake = self._connect()
+        pdc_reader.PDCClient.get("/srv/a")
+        with self.assertRaisesRegex(PDCError, "already connected"):
+            pdc_reader.PDCClient.get("/srv/b")
+        fake.init.assert_called_once()
 
     def test_second_server_refused_when_first_had_no_tmpdir(self):
-        fake = _fake_pdcpy(ready=True)
-        with mock.patch.object(pdc_reader, "_require_pdcpy", return_value=fake):
-            pdc_reader.PDCClient.get()
-            with self.assertRaisesRegex(PDCError, "already connected"):
-                pdc_reader.PDCClient.get("/srv/b")
+        self._connect()
+        pdc_reader.PDCClient.get()
+        with self.assertRaisesRegex(PDCError, "already connected"):
+            pdc_reader.PDCClient.get("/srv/b")
 
     def test_second_server_refused_when_only_env_differs(self):
-        fake = _fake_pdcpy(ready=True)
-        with mock.patch.object(pdc_reader, "_require_pdcpy", return_value=fake):
-            pdc_reader.PDCClient.get("/srv/a")
-            os.environ["PDC_TMPDIR"] = "/srv/b"
-            with self.assertRaisesRegex(PDCError, "already connected"):
-                pdc_reader.PDCClient.get()
+        self._connect()
+        pdc_reader.PDCClient.get("/srv/a")
+        os.environ["PDC_TMPDIR"] = "/srv/b"
+        with self.assertRaisesRegex(PDCError, "already connected"):
+            pdc_reader.PDCClient.get()
 
     def test_same_server_reused_however_it_is_named(self):
+        self._connect()
+        first = pdc_reader.PDCClient.get("/srv/a")
+        os.environ["PDC_TMPDIR"] = "/srv/x/../a"
+        self.assertIs(pdc_reader.PDCClient.get(), first)
+        self.assertIs(pdc_reader.PDCClient.get("/srv/a/"), first)
+
+    def test_explicit_tmpdir_does_not_replace_callers_default(self):
+        fake = self._connect()
+        os.environ["PDC_TMPDIR"] = "/srv/b"
+        pdc_reader.PDCClient.get("/srv/a")
+        self.assertEqual(fake.init_env, ["/srv/a"])
+        self.assertEqual(os.environ["PDC_TMPDIR"], "/srv/b")
+        # A later descriptor without pdc_tmpdir means server B, not the active A.
+        with self.assertRaisesRegex(PDCError, "already connected"):
+            pdc_reader.PDCClient.get()
+
+    def test_callers_env_restored_when_init_fails(self):
+        fake = self._connect()
+        fake.init.side_effect = fake.PDCError("boom")
+        os.environ["PDC_TMPDIR"] = "/srv/b"
+        with self.assertRaises(PDCError):
+            pdc_reader.PDCClient.get("/srv/a")
+        self.assertEqual(os.environ["PDC_TMPDIR"], "/srv/b")
+
+    def test_preexisting_connection_reused_when_env_matches(self):
+        fake = _fake_pdcpy(ready=True)
+        os.environ["PDC_TMPDIR"] = "/srv/a"
+        with mock.patch.object(pdc_reader, "_require_pdcpy", return_value=fake):
+            self.assertEqual(pdc_reader.PDCClient.get().tmpdir, "/srv/a")
+            pdc_reader.PDCClient._instance = None
+            self.assertEqual(pdc_reader.PDCClient.get("/srv/a/").tmpdir, "/srv/a")
+        fake.init.assert_not_called()
+
+    def test_preexisting_connection_to_other_server_refused(self):
+        fake = _fake_pdcpy(ready=True)
+        os.environ["PDC_TMPDIR"] = "/srv/a"
+        with mock.patch.object(pdc_reader, "_require_pdcpy", return_value=fake):
+            with self.assertRaisesRegex(PDCError, "already initialized.*'/srv/a'.*'/srv/b'"):
+                pdc_reader.PDCClient.get("/srv/b")
+        self.assertIsNone(pdc_reader.PDCClient._instance)
+
+    def test_preexisting_connection_without_env_refused(self):
         fake = _fake_pdcpy(ready=True)
         with mock.patch.object(pdc_reader, "_require_pdcpy", return_value=fake):
-            first = pdc_reader.PDCClient.get("/srv/a")
-            os.environ["PDC_TMPDIR"] = "/srv/x/../a"
-            self.assertIs(pdc_reader.PDCClient.get(), first)
-            self.assertIs(pdc_reader.PDCClient.get("/srv/a/"), first)
+            with self.assertRaisesRegex(PDCError, "PDC_TMPDIR is not set"):
+                pdc_reader.PDCClient.get("/srv/a")
+        self.assertIsNone(pdc_reader.PDCClient._instance)
 
     def test_init_failure_becomes_pdc_error(self):
         fake = _fake_pdcpy()

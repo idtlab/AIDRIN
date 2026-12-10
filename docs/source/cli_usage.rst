@@ -66,8 +66,9 @@ reads it through a small JSON descriptor with the ``.pdc`` extension that names 
    }
 
 ``objects`` is required. ``container`` is optional and only checked for existence.
-``pdc_tmpdir`` is the directory holding the server's ``server.cfg`` (the ``PDC_TMPDIR`` the
-server was started with); a relative path is resolved against the descriptor's directory, and
+``pdc_tmpdir`` is the directory holding the server's ``server.cfg``, which ``pdc_server`` writes
+there when it starts (it is the ``PDC_TMPDIR`` the server was started with, so you do not create
+the file yourself); a relative path is resolved against the descriptor's directory, and
 when it is omitted the ``PDC_TMPDIR`` environment variable is used, falling back to PDC's own
 default ``./pdc_tmp``. AIDRIN checks for a reachable server there before connecting and reports
 an error if there is none. PDC does not support Windows.
@@ -86,11 +87,19 @@ Use ``--selected-keys`` to choose objects from the descriptor.
    aidrin inventory /path/to/census.pdc
    aidrin data-quality /path/to/census.pdc --selected-keys age,income
 
-To try it on the bundled adult dataset, load its numeric columns into your PDC server, then read
-them back through the ``adult.pdc`` descriptor next to the script:
+To try it on the bundled adult dataset, start a PDC server, load the dataset's numeric columns
+into it, then read them back through the ``adult.pdc`` descriptor next to the script. The
+``pdc_server`` binary comes with your PDC build (see the build instructions in the
+`PDC repository <https://github.com/hpc-io/pdc>`_). Start it in its own terminal and leave it
+running, using the same ``PDC_TMPDIR`` in both terminals:
 
 .. code-block:: bash
 
+   # Terminal 1: start the server (it writes server.cfg into PDC_TMPDIR)
+   export PDC_TMPDIR=/path/to/pdc_tmp
+   mpiexec -n 1 $PDC_DIR/bin/pdc_server
+
+   # Terminal 2: load the sample and run AIDRIN against it
    export PDC_TMPDIR=/path/to/pdc_tmp
    python examples/sample_data/pdc/load_adult.py
    aidrin data-quality examples/sample_data/pdc/adult.pdc
@@ -100,7 +109,10 @@ its full INFO logging as well.
 
 ``.pdc`` descriptors are CLI/library only; local web upload does not offer them. Only one PDC
 client can run per host at a time unless it is launched with MPI (each non-MPI client binds port
-8000), so do not read from PDC in two AIDRIN processes on the same machine at once.
+8000), so do not read from PDC in two AIDRIN processes on the same machine at once. If your own
+Python code initializes PDCpy before calling AIDRIN, AIDRIN reuses that connection only when
+``PDC_TMPDIR`` is set and names the same server as the descriptor, since PDCpy cannot report which
+server it is connected to.
 
 ----
 
