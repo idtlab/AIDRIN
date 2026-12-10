@@ -50,22 +50,30 @@ from .runners import (
     run_temporal_completeness,
     run_variable_unit_validation,
 )
+from .collection import run_collection_metrics  # noqa: F401 - public headless API
 
 
+# collection_modes opts a runner into request-local table inputs. Native-file
+# and metadata-dependent metrics require their own contract before opting in.
 METRIC_REGISTRY: Dict[str, Dict[str, Any]] = {
     "completeness": {
+        "optional_visualization": True,
+        "collection_modes": ("independent", "stacked"),
         "category": "data-quality",
         "description": "Column completeness scores and overall completeness.",
         "runner": run_completeness,
         "required_args": [],
     },
     "duplicity": {
+        "collection_modes": ("independent", "stacked"),
         "category": "data-quality",
         "description": "Dataset duplicates ratio.",
         "runner": run_duplicity,
         "required_args": [],
     },
     "outliers": {
+        "optional_visualization": True,
+        "collection_modes": ("independent", "stacked"),
         "category": "data-quality",
         "description": "Outlier proportions for numerical columns.",
         "runner": run_outliers,
@@ -478,6 +486,7 @@ def summarize_dataset(
     """Return shape, per-column descriptive stats, and missing counts for a dataset."""
     from aidrin.file_handling.custom_loader import using_custom_loader
     from aidrin.file_handling.file_parser import read_file
+    from aidrin.file_handling.hashable_utils import hashable_series, safe_nunique
     from .runners import _build_file_info
 
     file_info = _build_file_info(
@@ -529,17 +538,20 @@ def summarize_dataset(
                 "missing": int(missing[col]),
             }
 
+    # Built from value_counts() rather than describe(): for an all-null column
+    # describe() reports top/freq as NaN, and int(NaN) raises. Mirrors the
+    # per-column summary in web/routes/core.py.
     categorical: Dict[str, Any] = {}
-    if cat_display:
-        desc = df[cat_display].describe()
-        for col in cat_display:
-            categorical[col] = {
-                "count": int(desc.loc["count", col]),
-                "unique": int(desc.loc["unique", col]),
-                "top": str(desc.loc["top", col]),
-                "freq": int(desc.loc["freq", col]),
-                "missing": int(missing[col]),
-            }
+    for col in cat_display:
+        series = hashable_series(df[col])
+        counts = series.value_counts(dropna=True)
+        categorical[col] = {
+            "count": int(series.notna().sum()),
+            "unique": safe_nunique(series, dropna=True),
+            "top": str(counts.index[0]) if not counts.empty else "—",
+            "freq": int(counts.iloc[0]) if not counts.empty else 0,
+            "missing": int(missing[col]),
+        }
 
     result = {
         "shape": {"rows": len(df), "columns": len(df.columns)},
@@ -767,7 +779,10 @@ def _run_metric_impl(
             "completeness", "duplicity", "outliers", "constant_feature_count",
             "max_pairwise_correlation", "skewness", "kurtosis",
         }:
-            result = metric["runner"](file_path, file_type, file_name)
+            runner_options = {}
+            if metric.get("optional_visualization"):
+                runner_options["include_visualization"] = kwargs.get("_include_visualization", True)
+            result = metric["runner"](file_path, file_type, file_name, **runner_options)
             return _finalize(result)
 
         return _run_registry_metric(

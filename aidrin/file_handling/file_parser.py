@@ -1,6 +1,9 @@
 import logging
 import os
 import tempfile
+from contextlib import contextmanager
+from contextvars import ContextVar
+import uuid
 
 from aidrin.file_handling.readers.csv_reader import csvReader
 from aidrin.file_handling.readers.excel_reader import excelReader
@@ -11,6 +14,25 @@ from aidrin.file_handling.readers.parquet_reader import parquetReader
 from aidrin.file_handling.readers.pdc_reader import PDCError, pdcReader
 from aidrin.file_handling.readers.root_reader import rootReader
 from aidrin.file_handling.readers.zarr_reader import zarrReader
+
+
+_loaded_table = ContextVar("aidrin_loaded_table", default=None)
+
+
+@contextmanager
+def using_loaded_table(frame):
+    """Bind one in-memory table to a unique input for synchronous metric calls.
+
+    Each read gets a private copy, as when reading an ordinary cached file.
+    This context never substitutes a table for an existing filesystem path.
+    """
+    file_info = (f"collection:{uuid.uuid4().hex}", "Collection", ".collection")
+    token = _loaded_table.set((file_info, frame))
+    try:
+        yield file_info
+    finally:
+        _loaded_table.reset(token)
+
 
 # Notes:
 # To add support for new file types:
@@ -259,7 +281,7 @@ def _unpack_file_info_extras(file_info):
     return selected_keys, embedded_loader
 
 
-def read_file(file_info, columns=None, loader=None):
+def read_file(file_info, columns=None, loader=None, *, write_cache=True, nullable_csv=False):
     """
 
     Parses a given file into pandas Dataframe.
@@ -282,6 +304,13 @@ def read_file(file_info, columns=None, loader=None):
     loader: str, optional
         Custom loader spec ``path.py:function``. When set (or present in the
         headless/Flask loader context), skips built-in readers.
+    write_cache: bool, optional
+        Allow a new frame cache beside the source. Existing cache reads are
+        available even when this is disabled.
+    nullable_csv: bool, optional
+        Parse CSV integers with nullable dtypes for stacking. Bypass ordinary
+        frame caches, which may already contain rounded integers. Other file
+        formats and the default read path retain their existing behavior.
     Returns
     ----------
     pd.Dataframe, None, or str
@@ -291,6 +320,11 @@ def read_file(file_info, columns=None, loader=None):
     For Zarr, an empty read raises ``ReaderReturnedNone`` so callers can
     supply ``selected_keys``.
     """
+    loaded = _loaded_table.get()
+    if loaded is not None and tuple(file_info[:3]) == loaded[0]:
+        frame = loaded[1]
+        return (frame if columns is None else frame[columns]).copy(deep=True)
+
     from aidrin.file_handling.custom_loader import (
         CustomLoaderError,
         _format_loader_failure,
@@ -342,7 +376,7 @@ def read_file(file_info, columns=None, loader=None):
         return None
 
     try:
-        cacheable = _frame_cache_enabled() and file_type in _CACHEABLE_FILE_TYPES
+        cacheable = _frame_cache_enabled() and file_type in _CACHEABLE_FILE_TYPES and not (nullable_csv and file_type == ".csv")
         cache_path = _frame_cache_path(file_path) if cacheable else None
 
         # Fast path: reload a fresh cache without touching the source.
@@ -365,7 +399,7 @@ def read_file(file_info, columns=None, loader=None):
             reader = reader_cls(file_path, file_upload_time_log, selected_keys=selected_keys)
         else:
             reader = reader_cls(file_path, file_upload_time_log)
-        df = reader.read()
+        df = reader.read(nullable=True) if nullable_csv and file_type == ".csv" else reader.read()
         file_upload_time_log.info("File successfully parsed!")
 
         # If a reader returns None (for example an invalid Zarr store/path or
@@ -404,7 +438,7 @@ def read_file(file_info, columns=None, loader=None):
         # Best-effort cache for future calls. Failure is non-fatal: we still
         # return the freshly parsed frame below, so a read-only directory or an
         # unserialisable frame never turns a successful parse into an error.
-        if cacheable:
+        if cacheable and write_cache:
             _write_frame_cache(cache_path, df)
 
         if columns is not None:
@@ -425,5 +459,7 @@ def read_file(file_info, columns=None, loader=None):
         # says which, so let it through rather than flattening it.
         raise
     except Exception as e:
+        if nullable_csv and file_type == ".csv":
+            raise ValueError(f"Unable to read CSV losslessly for stacking: {e}") from e
         file_upload_time_log.error(f"Error while Reading File: {e}", exc_info=True)
         return "Unable to read the uploaded file."
