@@ -418,13 +418,15 @@ def submit():
 
     endpoint_id = data.get("endpoint_id")
     file_path = data.get("file_path")
-    file_name = data.get("file_name", file_path.split("/")[-1] if file_path else "")
     file_type = data.get("file_type")
     metric_name = data.get("metric_name")
     params = data.get("params", {})
 
     if not all([endpoint_id, file_path, file_type, metric_name]):
         return jsonify({"error": "Missing required fields: endpoint_id, file_path, file_type, metric_name"}), 400
+    if not isinstance(file_path, str) or not isinstance(file_type, str):
+        return jsonify({"error": "file_path and file_type must be strings"}), 400
+    file_name = data.get("file_name", file_path.split("/")[-1])
     from aidrin.file_handling.file_parser import GLOBUS_FILE_TYPES
 
     # The worker dispatches on file_type through READER_MAP, which also holds

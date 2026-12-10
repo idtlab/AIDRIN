@@ -110,9 +110,8 @@ its full INFO logging as well.
 ``.pdc`` descriptors are CLI/library only; local web upload does not offer them. Only one PDC
 client can run per host at a time unless it is launched with MPI (each non-MPI client binds port
 8000), so do not read from PDC in two AIDRIN processes on the same machine at once. If your own
-Python code initializes PDCpy before calling AIDRIN, AIDRIN reuses that connection only when
-``PDC_TMPDIR`` is set and names the same server as the descriptor, since PDCpy cannot report which
-server it is connected to.
+Python code initializes PDCpy before calling AIDRIN, AIDRIN refuses to read through that
+connection, since PDCpy cannot report which server it is connected to; let AIDRIN connect instead.
 
 ----
 

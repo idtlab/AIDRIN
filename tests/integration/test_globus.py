@@ -1145,6 +1145,13 @@ def test_globus_submit_rejects_file_type_not_offered_for_globus(client, monkeypa
         response = client.post("/globus/submit", json={**_submission(), "file_type": file_type})
         assert response.status_code == 400
         assert "Unsupported file type" in response.get_json()["error"]
+    # Non-string values pass the required-field check but must not 500.
+    for field, value in (("file_type", [".csv"]), ("file_type", {"a": 1}), ("file_path", ["/remote/x.csv"]), ("file_path", {"a": 1})):
+        submission = {**_submission(), field: value}
+        submission.pop("file_name")
+        response = client.post("/globus/submit", json=submission)
+        assert response.status_code == 400
+        assert "must be strings" in response.get_json()["error"]
     assert submitted == []
 
     for file_type in (".zarr", ".xls, .xlsb, .xlsx, .xlsm"):
