@@ -122,7 +122,8 @@ def add_workspace_uploads(uploads, selected_type):
     selected_type = None if selected_type in ("auto", "") else selected_type
     types = [_normalize_file_type(selected_type, upload.filename) for upload in uploads]
     for upload, file_type in zip(uploads, types):
-        if file_type not in READER_MAP or file_type == ".zarr":
+        # .pdc descriptors contact a PDC server, so they are CLI and library only.
+        if file_type not in READER_MAP or file_type in (".zarr", ".pdc"):
             raise ValueError(f"Unsupported file type: {upload.filename}.")
         if len(uploads) > 1 and _normalize_file_type(None, upload.filename) != file_type:
             raise ValueError("Choose files matching the selected file type, or select Auto-detect.")
