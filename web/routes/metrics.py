@@ -17,6 +17,7 @@ from flask import (
     session,
     url_for,
 )
+from aidrin.errors import PublicValidationError
 from aidrin.file_handling.custom_loader import using_builtin_readers
 from aidrin.file_handling.file_parser import read_file, using_loaded_table
 from aidrin.file_handling.file_reference_policy import (
@@ -166,7 +167,7 @@ def _grouped_sequence_parameters(form):
     series = form.get("grouped_series")
     columns = form.getlist("group columns for grouped time series")
     if series == "columns" and not columns:
-        raise ValueError("Choose at least one column that identifies each series, or select One series per file.")
+        raise PublicValidationError("Choose at least one column that identifies each series, or select One series per file.")
     return {
         "group_columns": None if series == "file" else columns,
         "timestamp_column": form.get("timestamp column for grouped time series"),
@@ -220,9 +221,9 @@ def data_quality():
                 with using_builtin_readers():
                     result = preview_grouped_columns([(member.path, member.name, member.file_type) for member in members])
                 return jsonify(result)
-            except ValueError as exc:
-                return jsonify({"error": str(exc)}), 400
-            except (OSError, TypeError):
+            except PublicValidationError as exc:
+                return jsonify({"error": exc.public_message}), 400
+            except (OSError, TypeError, ValueError):
                 metric_time_log.warning("Unable to preview selected columns", exc_info=True)
                 return jsonify({"error": "A quick preview of the selected files is unavailable."}), 400
         if action in {"detect_grouped_timing", "suggest_grouped_interval"}:
@@ -238,11 +239,11 @@ def data_quality():
                 else:
                     result = detect_grouped_timing([file_info], **options)
                 if action == "suggest_grouped_interval" and result.get("interval_error"):
-                    raise ValueError(result["interval_error"])
+                    return jsonify({"error": result["interval_error"]}), 400
                 return jsonify(result)
-            except ValueError as exc:
-                return jsonify({"error": str(exc)}), 400
-            except (OSError, TypeError):
+            except PublicValidationError as exc:
+                return jsonify({"error": exc.public_message}), 400
+            except (OSError, TypeError, ValueError):
                 metric_time_log.warning("Unable to sample timestamps", exc_info=True)
                 return jsonify({"error": "A quick sample is unavailable. Enter the expected interval manually."}), 400
         start_time = time.time()

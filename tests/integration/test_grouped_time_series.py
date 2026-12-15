@@ -183,3 +183,24 @@ def test_web_sequence_precision_and_existing_score_formatting(client):
     formatted = format_dict_values({'sequence': result, 'score': {'ratio': .123456}})
     assert formatted['sequence'] == result
     assert formatted['score']['ratio'] == .123
+
+
+@pytest.mark.parametrize(('action', 'target'), [
+    ('preview_grouped_columns', 'metrics.workspace_collection_members'),
+    ('detect_grouped_timing', 'metrics.detect_grouped_timing'),
+    ('suggest_grouped_interval', 'grouped_interval.suggest_sample_interval'),
+    ('detect_grouped_timing', 'grouped_interval.suggest_sample_interval'),
+])
+def test_grouped_preview_hides_internal_value_errors(client, monkeypatch, action, target):
+    def fail(*args, **kwargs):
+        raise ValueError('internal reader details')
+
+    assert client.post('/inspector', data={
+        'file': (io.BytesIO(b't,value\n0,1\n1,2\n2,3\n'), 'series.csv'),
+        'fileTypeSelector': '.csv',
+    }).status_code == 302
+    monkeypatch.setattr('web.routes.' + target, fail)
+    response = suggest_interval(client, action=action)
+    assert response.status_code == 400
+    assert response.get_json()['error']
+    assert 'internal reader details' not in response.get_data(as_text=True)

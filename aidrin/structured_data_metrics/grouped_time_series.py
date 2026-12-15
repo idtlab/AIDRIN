@@ -11,6 +11,7 @@ import numpy as np
 import pandas as pd
 from celery import shared_task
 
+from aidrin.errors import PublicValidationError
 from aidrin.file_handling.file_parser import read_file
 from aidrin.file_handling.readers.base_reader import exact_integer_frame
 
@@ -139,10 +140,10 @@ def detect_time_kind(series):
         else:
             continue
         if detected is not None and detected != kind:
-            raise ValueError("Time column contains both numbers and dates. Choose Numeric time or Date and time to continue.")
+            raise PublicValidationError("Time column contains both numbers and dates. Choose Numeric time or Date and time to continue.")
         detected = kind
     if detected is None:
-        raise ValueError("Could not detect the time format. Choose Numeric time or Date and time to continue.")
+        raise PublicValidationError("Could not detect the time format. Choose Numeric time or Date and time to continue.")
     return detected
 
 
@@ -216,14 +217,14 @@ def suggest_sample_interval(frame, group_columns, timestamp_column, time_kind, *
         candidate = median_low(deltas)
         matching = sum(math.isclose(delta, candidate, rel_tol=_INTERVAL_ROUNDOFF) for delta in deltas)
         if matching * 3 < len(deltas) * 2:
-            raise ValueError("The sampled timestamps have uneven spacing. Enter the expected interval manually.")
+            raise PublicValidationError("The sampled timestamps have uneven spacing. Enter the expected interval manually.")
         candidates.append(candidate)
         matching_intervals += matching
     if matching_intervals < 2:
-        raise ValueError("There are too few usable intervals in the sample. Enter the expected interval manually.")
+        raise PublicValidationError("There are too few usable intervals in the sample. Enter the expected interval manually.")
     candidate = median_low(candidates)
     if any(not math.isclose(interval, candidate, rel_tol=_INTERVAL_ROUNDOFF) for interval in candidates):
-        raise ValueError("The sampled series have different intervals. Enter the expected interval manually.")
+        raise PublicValidationError("The sampled series have different intervals. Enter the expected interval manually.")
     return candidate
 
 

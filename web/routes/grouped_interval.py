@@ -7,6 +7,7 @@ import time
 import pandas as pd
 from flask import current_app
 
+from aidrin.errors import PublicValidationError
 from aidrin.file_handling.file_parser import read_file
 from aidrin.file_handling.readers.base_reader import exact_integer_frame, exact_integer_values
 from aidrin.structured_data_metrics.grouped_time_series import detect_time_kind, suggest_sample_interval, suggest_time_column
@@ -94,12 +95,12 @@ def preview_grouped_columns(file_infos):
 def detect_grouped_timing(file_infos, group_columns, timestamp_column, time_kind, *, estimate_interval=True):
     """Detect format and cadence independently on bounded samples within files."""
     if not timestamp_column:
-        raise ValueError("Choose a time column to suggest an interval.")
+        raise PublicValidationError("Choose a time column to suggest an interval.")
     if time_kind not in {"auto", "numeric", "datetime"}:
-        raise ValueError("Choose a valid time format.")
+        raise PublicValidationError("Choose a valid time format.")
     group_columns = group_columns or []
     if timestamp_column in group_columns or len(set(group_columns)) != len(group_columns):
-        raise ValueError("Choose distinct series identifiers separately from the time column.")
+        raise PublicValidationError("Choose distinct series identifiers separately from the time column.")
     columns = [timestamp_column, *group_columns]
     deadline = time.monotonic() + _TIME_BUDGET
     total = len(file_infos)
@@ -109,24 +110,24 @@ def detect_grouped_timing(file_infos, group_columns, timestamp_column, time_kind
     format_used = interval = interval_error = None
     for file_info in file_infos:
         if time.monotonic() >= deadline:
-            raise ValueError(_TIMED_OUT)
+            raise PublicValidationError(_TIMED_OUT)
         frame = _read_interval_sample(file_info, columns)
         if not isinstance(frame, pd.DataFrame) or not frame.columns.is_unique or any(column not in frame for column in columns):
-            raise ValueError("A quick sample of the selected columns is unavailable. Enter the expected interval manually.")
+            raise PublicValidationError("A quick sample of the selected columns is unavailable. Enter the expected interval manually.")
         kind = detect_time_kind(frame[timestamp_column]) if time_kind == "auto" else time_kind
         if format_used is not None and kind != format_used:
-            raise ValueError("The sampled files use different time formats. Enter the expected interval manually.")
+            raise PublicValidationError("The sampled files use different time formats. Enter the expected interval manually.")
         format_used = kind
         if estimate_interval and interval_error is None:
             try:
                 candidate = suggest_sample_interval(frame, group_columns, timestamp_column, kind, iso_dates_only=time_kind == "auto")
                 if interval is not None and not math.isclose(candidate, interval, rel_tol=1e-9):
-                    raise ValueError("The sampled files have different intervals. Enter the expected interval manually.")
+                    raise PublicValidationError("The sampled files have different intervals. Enter the expected interval manually.")
                 interval = interval or candidate
-            except ValueError as exc:
-                interval_error = str(exc)
+            except PublicValidationError as exc:
+                interval_error = exc.public_message
         if time.monotonic() >= deadline:
-            raise ValueError(_TIMED_OUT)
+            raise PublicValidationError(_TIMED_OUT)
     result = {"time_kind": format_used, "sampled_files": sampled, "total_files": total}
     if interval_error:
         result["interval_error"] = interval_error
