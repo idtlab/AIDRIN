@@ -77,7 +77,14 @@ def check_inspector_file():
     if file_id == session.get("active_workspace_file_id") and (
         revision is None or revision == session.get("workspace_input_revision")
     ):
-        entry = next((item for item in workspace_files() if item["id"] == file_id), None)
+        try:
+            files = workspace_files()
+        except (OSError, ValueError):
+            # An unreadable inventory cannot confirm this tab; reloading the
+            # Inspector recovers the same way its GET handler does.
+            file_upload_time_log.warning("Workspace inventory could not be loaded", exc_info=True)
+            files = []
+        entry = next((item for item in files if item["id"] == file_id), None)
         if entry and available_workspace_file(entry):
             return None
     message = "The active file changed or expired. Reload the Inspector and try again."
