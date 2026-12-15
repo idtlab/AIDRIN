@@ -1153,3 +1153,35 @@ class TestGridTables:
         ).read()
 
         assert row_unit(df) == "grid cell"
+
+
+class TestPandasHDFStoreUndecodableFrames:
+    """A frame pandas decoded but cannot hand back must not fall back.
+
+    The raw block walk below the store branch in read() returns pandas'
+    private layout as data: the axis label arrays become rows and a pickled
+    object column becomes a cell of raw bytes, so metrics would score storage
+    internals instead of reporting an unreadable file.
+    """
+
+    def test_empty_frame_reads_as_none_not_as_raw_blocks(self, tmp_path, logger, caplog):
+        pytest.importorskip("tables")
+        fpath = str(tmp_path / "empty_frame.h5")
+        pd.DataFrame(
+            {"name": pd.Series([], dtype="object"), "v": pd.Series([], dtype="float64")}
+        ).to_hdf(fpath, key="df", format="fixed")
+
+        with caplog.at_level(logging.ERROR):
+            df = hdf5Reader(fpath, logger).read()
+
+        assert df is None
+        assert any("holds an empty frame" in message for message in caplog.messages)
+
+    def test_a_plain_pytables_file_still_falls_back_to_its_datasets(self, tmp_path, logger):
+        """PYTABLES_FORMAT_VERSION alone does not mean a pandas store."""
+        fpath = str(tmp_path / "plain_pytables.h5")
+        with h5py.File(fpath, "w") as f:
+            f.attrs["PYTABLES_FORMAT_VERSION"] = "2.1"
+            f.create_dataset("temp", data=np.arange(5, dtype="f8"))
+
+        assert hdf5Reader(fpath, logger).read() is not None

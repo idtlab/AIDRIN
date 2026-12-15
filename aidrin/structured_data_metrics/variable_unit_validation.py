@@ -10,7 +10,6 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 import h5py
-import pandas as pd
 import pyarrow.parquet as pq
 from celery import shared_task
 from pint import UnitRegistry, pint_eval
@@ -20,6 +19,7 @@ from pint.facets.plain import ScaleConverter
 from pint.util import string_preprocessor
 
 from aidrin.file_handling.file_parser import _unpack_file_info_extras
+from aidrin.file_handling.hdf5_pickle_guard import open_hdf_store
 from aidrin.file_handling.value_iterators import iter_targets
 from aidrin.file_handling.readers.hdf5_reader import hdf5Reader
 
@@ -307,7 +307,7 @@ def _discover_parquet(file_path: str) -> List[Dict[str, Any]]:
 
 def _pandas_hdf_columns(file_path: str) -> List[Dict[str, Any]]:
     targets = []
-    with pd.HDFStore(file_path, mode="r") as store:
+    with open_hdf_store(file_path) as store:
         keys = store.keys()
         for key in keys:
             storer = store.get_storer(key)

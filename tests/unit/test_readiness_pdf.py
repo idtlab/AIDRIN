@@ -9,6 +9,7 @@ from aidrin.report.pdf.pdf import (
     FootnoteRegistry,
     _cap_na_rows,
     _fair_value_rows,
+    _kpi_tiles,
     _make_readiness_pdf_url_fetcher,
     _na_row,
     _prepare_fair_compliance,
@@ -16,6 +17,7 @@ from aidrin.report.pdf.pdf import (
     _prepare_governance,
     _prepare_overview,
     build_pdf_context,
+    fmt_num,
     fmt_pct,
     pdf_filename,
     readiness_pdf_logo_uri,
@@ -27,6 +29,29 @@ class TestReadinessPdfFormatters(unittest.TestCase):
     def test_fmt_pct(self):
         self.assertEqual(fmt_pct(0.912), "91.20%")
         self.assertEqual(fmt_pct(None), "N/A")
+
+    def test_formatters_treat_non_finite_values_as_not_available(self):
+        for value in (float("nan"), float("inf"), float("-inf")):
+            self.assertEqual(fmt_pct(value), "N/A")
+            self.assertEqual(fmt_num(value), "N/A")
+
+    def test_kpi_tiles_survive_non_finite_values(self):
+        """A NaN KPI (e.g. outlier score over an all-NaN column) must not crash.
+
+        round(float("nan")) raises "cannot convert float NaN to integer".
+        """
+        tiles = _kpi_tiles(
+            {
+                "kpis": [
+                    {"id": "outlier_cleanliness", "label": "Outliers", "value": float("nan")},
+                    {"id": "completeness", "label": "Completeness", "value": float("inf")},
+                    {"id": "uniqueness", "label": "Uniqueness", "value": 0.5},
+                ]
+            }
+        )
+        self.assertEqual([t["display"] for t in tiles], ["N/A", "N/A", "50.00%"])
+        self.assertEqual([t["width_pct"] for t in tiles], [0, 0, 50])
+        self.assertEqual([t["status"] for t in tiles], ["unknown", "unknown", "poor"])
 
 
 class TestReadinessPdfContext(unittest.TestCase):

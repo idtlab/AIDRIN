@@ -70,7 +70,9 @@ def calculate_outliers(file_info):
     -------
     dict
         ``{"Outlier scores": {col: float, "Overall outlier score": float},
-        "Outliers Visualization": base64_str}``
+        "Outliers Visualization": base64_str}``. Entirely empty numerical
+        columns are excluded from the scores and listed under
+        ``"Columns without values"``.
     """
     _eager_celery()
     from aidrin.structured_data_metrics.outliers import outliers

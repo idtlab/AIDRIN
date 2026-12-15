@@ -264,6 +264,53 @@ class TestOutliers(unittest.TestCase):
         self.assertIn("b", scores)
         self.assertIn("Overall outlier score", scores)
 
+    def test_overall_score_is_mean_of_column_scores(self):
+        df = pd.DataFrame({
+            "a": list(range(1, 21)) + [1000],
+            "b": [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21],
+        })
+        fi = _write_csv(df)
+        try:
+            result = outliers.apply(args=(fi,)).get()
+        finally:
+            _clean(fi[0])
+
+        scores = result["Outlier scores"]
+        per_column = [v for k, v in scores.items() if k != "Overall outlier score"]
+        self.assertAlmostEqual(scores["Overall outlier score"], sum(per_column) / len(per_column))
+        self.assertNotIn("Columns without values", result)
+
+    def test_all_empty_column_does_not_poison_overall_score(self):
+        """An all-NaN numeric column has no score; it must not turn the overall into NaN."""
+        values = list(range(1, 21)) + [1000]
+        df = pd.DataFrame({"a": values, "empty": [np.nan] * len(values)})
+        fi = _write_csv(df)
+        try:
+            result = outliers.apply(args=(fi,)).get()
+            with_visual = result.get("Outliers Visualization")
+        finally:
+            _clean(fi[0])
+
+        scores = result["Outlier scores"]
+        self.assertNotIn("empty", scores)
+        self.assertEqual(result["Columns without values"], ["empty"])
+        self.assertFalse(np.isnan(scores["Overall outlier score"]))
+        self.assertAlmostEqual(scores["Overall outlier score"], scores["a"])
+        self.assertTrue(with_visual)
+
+    def test_every_numeric_column_empty_returns_clear_error(self):
+        df = pd.DataFrame({"e1": [np.nan] * 5, "e2": [np.nan] * 5})
+        fi = _write_csv(df)
+        try:
+            result = outliers.apply(args=(fi,)).get()
+        finally:
+            _clean(fi[0])
+
+        self.assertIn("Error", result)
+        self.assertNotIn("Axis limits", result["Error"])
+        self.assertEqual(result["Columns without values"], ["e1", "e2"])
+        self.assertNotIn("Outlier scores", result)
+
 
 if __name__ == "__main__":
     unittest.main()

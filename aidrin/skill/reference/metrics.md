@@ -93,6 +93,7 @@ aidrin run duplicity examples/sample_data/csv/adult.csv
 - **Args:** none (file only)
 - **Output keys:**
   - `Outlier scores` — object mapping each numerical column name to its outlier proportion, plus `"Overall outlier score"` as an aggregate scalar
+  - `Columns without values` — list of numerical columns that are entirely empty; they have no score and are excluded from the overall score. Present only when there are any. If every numerical column is empty the result is an `Error` instead.
 - **Direction:** higher outlier proportion = more anomalies to inspect. 0.0 = no outliers detected in that column.
 
 **Example:**

@@ -7,6 +7,27 @@ from aidrin.structured_data_metrics.completeness import completeness
 from aidrin.structured_data_metrics.duplicity import duplicity
 from aidrin.structured_data_metrics.outliers import outliers
 
+# Cap how many empty-column names appear in the one-line readiness note.
+_OUTLIER_SKIP_NOTE_MAX_NAMES = 5
+
+
+def outliers_skip_note(columns_without_values):
+    """One-line note when empty numerical columns were skipped for outliers."""
+    if not columns_without_values:
+        return None
+    names = [str(col) for col in columns_without_values]
+    n = len(names)
+    shown = names[:_OUTLIER_SKIP_NOTE_MAX_NAMES]
+    listed = ", ".join(shown)
+    if n > _OUTLIER_SKIP_NOTE_MAX_NAMES:
+        listed = f"{listed}, +{n - _OUTLIER_SKIP_NOTE_MAX_NAMES} more"
+    noun = "column" if n == 1 else "columns"
+    verb = "has" if n == 1 else "have"
+    return (
+        f"Skipped {n} empty numerical {noun} with no values ({listed}); "
+        f"{'it' if n == 1 else 'they'} {verb} no outlier score."
+    )
+
 
 def build_data_quality_section(file_info, include_visualizations=False):
     """Compute the data-quality portion of the readiness report.
@@ -33,6 +54,12 @@ def build_data_quality_section(file_info, include_visualizations=False):
             k: v for k, v in out_scores_raw.items() if k != "Overall outlier score"
         }
     outliers_error = out.get("Error") if isinstance(out, dict) else None
+    columns_without_values = (
+        list(out.get("Columns without values") or [])
+        if isinstance(out, dict)
+        else []
+    )
+    outliers_note = outliers_skip_note(columns_without_values)
 
     # --- Duplicity --------------------------------------------------------
     dup = duplicity(file_info)
@@ -128,6 +155,8 @@ def build_data_quality_section(file_info, include_visualizations=False):
                 "visualization": out.get("Outliers Visualization") if include_visualizations and isinstance(out, dict) else None,
                 "visualization_deferred": not include_visualizations,
                 "error": outliers_error,
+                "columns_without_values": columns_without_values or None,
+                "note": outliers_note,
             },
             "duplicity": {"overall": overall_duplicity},
         },

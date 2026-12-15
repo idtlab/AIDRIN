@@ -430,14 +430,16 @@ def get_metric_info(name: str) -> Dict[str, Any]:
 
 
 def inventory(file_path: str, file_type: Optional[str] = None) -> Dict[str, Any]:
-    """Classify an HDF5/Zarr file's on-disk layout without reading it as a table.
+    """Classify an HDF5/ROOT/Zarr file's or PDC descriptor's layout without reading it as a table.
 
     Returns the reader's ``inventory()`` dict: ``{"type", "datasets", "groups"}``.
     ``type`` is one of ``empty``, ``single_dataset``, ``multi_dataset``, or
     ``legacy`` (see ``aidrin.file_handling.readers.structured`` for what each
     means) -- ``multi_dataset`` is the layout that ``run``/``data-quality``/
     ``summarize`` refuse to auto-flatten, and needs an explicit
-    ``selected_keys`` choice.
+    ``selected_keys`` choice. For a ``.pdc`` descriptor this connects to the
+    PDC server and reports the shapes and types of the objects it names,
+    without reading their data.
 
     Every other supported format (CSV, Parquet, Excel, JSON, NumPy) is always
     read as a single table and has no ambiguous layout to vet, so this raises
@@ -495,6 +497,7 @@ def summarize_dataset(
     """Return shape, per-column descriptive stats, and missing counts for a dataset."""
     from aidrin.file_handling.custom_loader import using_custom_loader
     from aidrin.file_handling.file_parser import read_file
+    from aidrin.file_handling.hashable_utils import hashable_series, safe_nunique
     from .runners import _build_file_info
 
     file_info = _build_file_info(
@@ -546,17 +549,20 @@ def summarize_dataset(
                 "missing": int(missing[col]),
             }
 
+    # Built from value_counts() rather than describe(): for an all-null column
+    # describe() reports top/freq as NaN, and int(NaN) raises. Mirrors the
+    # per-column summary in web/routes/core.py.
     categorical: Dict[str, Any] = {}
-    if cat_display:
-        desc = df[cat_display].describe()
-        for col in cat_display:
-            categorical[col] = {
-                "count": int(desc.loc["count", col]),
-                "unique": int(desc.loc["unique", col]),
-                "top": str(desc.loc["top", col]),
-                "freq": int(desc.loc["freq", col]),
-                "missing": int(missing[col]),
-            }
+    for col in cat_display:
+        series = hashable_series(df[col])
+        counts = series.value_counts(dropna=True)
+        categorical[col] = {
+            "count": int(series.notna().sum()),
+            "unique": safe_nunique(series, dropna=True),
+            "top": str(counts.index[0]) if not counts.empty else "—",
+            "freq": int(counts.iloc[0]) if not counts.empty else 0,
+            "missing": int(missing[col]),
+        }
 
     result = {
         "shape": {"rows": len(df), "columns": len(df.columns)},

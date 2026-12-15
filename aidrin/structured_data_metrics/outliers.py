@@ -19,6 +19,8 @@ def outliers(self: Task, file_info, include_visualization=True):
     For each numerical column, computes the inter-quartile range (IQR) and
     flags values below ``Q1 - 1.5*IQR`` or above ``Q3 + 1.5*IQR`` as
     outliers.  Columns with zero IQR (no variability) receive a score of 0.
+    Numerical columns with no values at all have no defined score; they are
+    left out of the scores and listed under ``"Columns without values"``.
     An overall outlier score is the mean across all column scores.  A bar-chart
     visualisation of per-column scores is included.
 
@@ -33,7 +35,10 @@ def outliers(self: Task, file_info, include_visualization=True):
         ``{"Outlier scores": {col: float, "Overall outlier score": float},
         "Outliers Visualization": base64_str}``
         where each per-column score is the proportion of outliers in ``[0, 1]``.
-        Returns ``{"Error": str}`` if no numerical columns are found.
+        ``"Columns without values"`` (list of names) is present only when some
+        numerical column is entirely empty.
+        Returns ``{"Error": str}`` if no numerical columns are found, or if none
+        of them has any values.
     """
     try:
         logger.info("Outliers task started")
@@ -52,13 +57,17 @@ def outliers(self: Task, file_info, include_visualization=True):
                 return {"Error": "No numerical features found in the dataset."}
 
             proportions_dict = {}
+            columns_without_values = []
 
             # Process each column separately
             for col in numerical_columns.columns:
                 series = numerical_columns[col].dropna()
 
                 if series.empty:
-                    proportions_dict[col] = np.nan
+                    # An all-empty column has no defined outlier proportion. A NaN
+                    # score here would poison every aggregate and chart built from
+                    # the scores, so report the column separately instead.
+                    columns_without_values.append(str(col))
                     continue
 
                 q1 = series.quantile(0.25)
@@ -73,19 +82,21 @@ def outliers(self: Task, file_info, include_visualization=True):
                 mask = (series < (q1 - 1.5 * IQR)) | (series > (q3 + 1.5 * IQR))
                 proportions_dict[col] = mask.mean()  # proportion of outliers
 
-            # Calculate overall outlier score
-            valid_values = [v for v in proportions_dict.values() if not np.isnan(v)]
-            overall_score = np.mean(valid_values) if valid_values else 0.0
-            proportions_dict["Overall outlier score"] = overall_score
+            if not proportions_dict:
+                return {
+                    "Error": "No numerical feature has any values, so outliers cannot be scored.",
+                    "Columns without values": columns_without_values,
+                }
+
+            # Overall score is the mean of the per-column proportions
+            proportions_dict["Overall outlier score"] = np.mean(list(proportions_dict.values()))
 
             # Ensure all column names are strings to avoid numpy array issues
             proportions_dict = {str(k): v for k, v in proportions_dict.items()}
 
-            # Calculate the average of dictionary values
-            average_value = sum(proportions_dict.values()) / len(proportions_dict)
-            proportions_dict["Overall outlier score"] = average_value
-            # add the average to dictionary
             out_dict["Outlier scores"] = proportions_dict
+            if columns_without_values:
+                out_dict["Columns without values"] = columns_without_values
 
             # Create bar chart for feature-level outlier proportions only
             feature_scores = {

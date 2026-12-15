@@ -166,20 +166,38 @@ def _fail_on_remote_error(result: object, remote_opts) -> None:
     return a plain ``{"Error": "No numerical features found in the dataset."}``
     as an ordinary result for input they cannot score, which the local CLI
     prints and exits 0 on; the worker passes such a result back untouched.
-    ``ErrorType`` is set only by the runner's ``except`` wrapper, so requiring
-    it separates "the worker raised" from "the metric reported a problem", and
-    remote keeps matching local in both cases.
+    ``ErrorType`` is set only on an exception path -- by a metric module's own
+    ``except`` block (see ``class_imbalance.py``, ``privacy_measure.py``) or by
+    the runner wrapping the call -- and never on a result the metric computed.
+    Requiring it separates "something raised" from "the metric reported a
+    problem", and remote keeps matching local in both cases.
 
     Only a *top-level* error counts: a batch result is keyed by metric name, so
     an error nested under one metric is that metric failing, which the local
     path also reports in its JSON without failing the run.
     """
-    if remote_opts is None or not isinstance(result, dict):
+    if remote_opts is None:
         return
-    if "ErrorType" not in result:
-        return
-    error = result.get("Error", "remote execution failed")
     # stdout stays for results only.
+    _exit_if_failed(result, default_message="remote execution failed")
+
+
+def _is_failed_run(result: object) -> bool:
+    """True when the result came back off an exception path.
+
+    See ``_fail_on_remote_error`` for why ``ErrorType``, not ``Error``, marks
+    a failure, and where it gets set. Only the top level counts, so a batch
+    with one failed metric still succeeds and reports that metric's error in
+    its JSON.
+    """
+    return isinstance(result, dict) and "ErrorType" in result
+
+
+def _exit_if_failed(result: object, default_message: str = "metric failed") -> None:
+    """Exit 1 on a failed run, after the caller has printed the result JSON."""
+    if not _is_failed_run(result):
+        return
+    error = result.get("Error", default_message)
     sys.stderr.write(f"Error: {result['ErrorType']}: {error}\n")
     raise SystemExit(1)
 
@@ -475,7 +493,7 @@ def _configure_minimal_run_args(parser: argparse.ArgumentParser) -> None:
         "--selected-keys",
         dest="selected_keys",
         default=None,
-        help="Comma-separated HDF5/Zarr array paths to read",
+        help="Comma-separated HDF5/Zarr array paths or PDC object names to read",
     )
     parser.add_argument("-v", "--verbose", action="store_true", help="Show progress output")
     parser.add_argument("-o", "--output", default=None, help="Path to write JSON results")
@@ -1092,7 +1110,7 @@ def main() -> None:
         "--selected-keys",
         dest="selected_keys",
         default=None,
-        help="Comma-separated HDF5/Zarr array paths to read",
+        help="Comma-separated HDF5/Zarr array paths or PDC object names to read",
     )
     dq_parser.add_argument("-v", "--verbose", action="store_true", help="Show progress output")
     dq_parser.add_argument("--detail", action="store_true", help="Output full per-feature JSON instead of summary")
@@ -1105,7 +1123,7 @@ def main() -> None:
         "--file-type",
         dest="file_type",
         default=None,
-        help="File type override (csv, parquet, xlsx, hdf5, json, npz, zarr)",
+        help="File type override (csv, parquet, xlsx, hdf5, json, npz, zarr, pdc)",
     )
     summarize_parser.add_argument(
         "--loader",
@@ -1117,7 +1135,7 @@ def main() -> None:
         "--selected-keys",
         dest="selected_keys",
         default=None,
-        help="Comma-separated HDF5/Zarr array paths to read",
+        help="Comma-separated HDF5/Zarr array paths or PDC object names to read",
     )
     summarize_parser.add_argument(
         "--max-features", dest="max_features", type=int, default=None,
@@ -1129,9 +1147,9 @@ def main() -> None:
     # HDF5/Zarr layout inspection
     inventory_parser = subparsers.add_parser(
         "inventory",
-        help="Classify an HDF5/Zarr file's on-disk layout and list its datasets, without reading it as a table",
+        help="Classify an HDF5/ROOT/Zarr file's on-disk layout, or a PDC descriptor's objects, without reading it as a table",
     )
-    inventory_parser.add_argument("file_path", help="Path to the HDF5 (.h5) or Zarr (.zarr) file")
+    inventory_parser.add_argument("file_path", help="Path to the HDF5 (.h5), ROOT (.root), Zarr (.zarr) or PDC descriptor (.pdc) file")
     inventory_parser.add_argument("--file-type", dest="file_type", default=None, help="Input file type override")
     inventory_parser.add_argument("-o", "--output", default=None, help="Path to write JSON results")
 
@@ -1341,10 +1359,11 @@ def main() -> None:
                 _fail_on_remote_error(result, remote_opts)
                 rounded = _round_floats(result)
                 _write_output_file(rounded, getattr(args, "output", None))
-                if getattr(args, "detail", True):
+                if getattr(args, "detail", True) or _is_failed_run(result):
                     _dump_result(rounded)
                 else:
                     _summarize_metric(metric_key, result)
+                _exit_if_failed(result)
                 return
 
             # Custom metrics/remedies
@@ -1379,10 +1398,11 @@ def main() -> None:
                 )
                 rounded = _round_floats(result)
                 _write_output_file(rounded, getattr(args, "output", None))
-                if getattr(args, "detail", True):
+                if getattr(args, "detail", True) or _is_failed_run(result):
                     _dump_result(rounded)
                 else:
                     _summarize_metric(args.name.strip().lower(), result)
+                _exit_if_failed(result)
                 return
 
         # Top-level metric shortcut (e.g., `aidrin completeness ...`)
@@ -1401,10 +1421,11 @@ def main() -> None:
                     **_build_run_kwargs(args),
                 )
             _fail_on_remote_error(result, remote_opts)
-            if getattr(args, "detail", True):
+            if getattr(args, "detail", True) or _is_failed_run(result):
                 _dump_result(_round_floats(result))
             else:
                 _summarize_metric(args.command, result)
+            _exit_if_failed(result)
             return
 
         if args.command == "collection":
@@ -1435,6 +1456,7 @@ def main() -> None:
             rounded = _round_floats(result)
             _write_output_file(rounded, getattr(args, "output", None))
             _dump_result(rounded)
+            _exit_if_failed(result)
             return
 
         if args.command == "summarize":
@@ -1448,10 +1470,11 @@ def main() -> None:
             _fail_on_remote_error(result, remote_opts)
             rounded = _round_floats(result)
             _write_output_file(rounded, getattr(args, "output", None))
-            if args.human_readable:
+            if args.human_readable and not _is_failed_run(result):
                 _print_summary_table(result, args.file_path)
             else:
                 _dump_result(rounded)
+            _exit_if_failed(result)
             return
 
         if args.command == "data-quality":
@@ -1466,10 +1489,11 @@ def main() -> None:
             _fail_on_remote_error(result, remote_opts)
             rounded = _round_floats(result)
             _write_output_file(rounded, getattr(args, "output", None))
-            if args.detail:
+            if args.detail or _is_failed_run(result):
                 _dump_result(rounded)
             else:
                 _summarize_data_quality(result)
+            _exit_if_failed(result)
             return
 
         if args.command == "inventory":

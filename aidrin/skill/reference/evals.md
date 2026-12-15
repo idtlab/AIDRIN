@@ -83,12 +83,12 @@ uv run aidrin run class-imbalance examples/sample_data/csv/adult.csv NoSuchColum
 **Outcome:**
 ```json
 {"Error": "Target feature 'NoSuchColumn' not found in the dataset", "ErrorType": "Validation Error", ...}
-exit=0
+exit=1
 ```
 
-**Important finding:** `aidrin run` always exits 0, even on validation errors — errors are encoded in the JSON output body rather than the exit code. The skill's Step 7 instruction to "record as 'Not run: <reason>' and continue" is the correct pattern, but it cannot use exit-code detection to identify failures. The skill must inspect the JSON output for an `"Error"` key.
+**Important finding:** a result carrying `ErrorType` exits 1, and `Error: <ErrorType>: <message>` also goes to stderr; the error JSON is still printed to stdout. A result with a plain `"Error"` key and no `"ErrorType"` (the metric ran but cannot score the input) exits 0, as does a per-metric error nested inside `aidrin batch` output. So the exit code catches failed runs but not every error: the skill must still inspect the JSON for an `"Error"` key. The skill's Step 7 instruction to "record as 'Not run: <reason>' and continue" is the correct pattern either way.
 
-**PASS with caveat** — error isolation works at the JSON-body level. The skill's workflow handles this correctly by running metrics individually and inspecting output, but the metrics.md and SKILL.md do not explicitly document the always-exit-0 behavior. Skill authors should be aware when writing post-run logic.
+**PASS** — error isolation works at both the exit-code and JSON-body level. The skill's workflow handles it by running metrics individually and inspecting output.
 
 ---
 
@@ -121,7 +121,7 @@ keys match what the skill documents.
 | 1. Training intent (CSV batch + per-metric run) | PASS |
 | 2. Non-CSV schema read + metric run (JSON) | PASS |
 | 3. Absent metric (`data_drift`) → scaffold + run end-to-end | PASS |
-| 4. Error isolation — bad column, exit code behavior | PASS (with caveat: always exits 0) |
+| 4. Error isolation — bad column, exit code behavior | PASS (exits 1; plain `Error` results exit 0) |
 | 5. Data-structure metrics (max-pairwise-correlation, skewness, kurtosis) | PASS |
 
-All core building blocks work. One behavioral note: `aidrin run` always exits 0 regardless of validation errors; errors are indicated only in the JSON body (`"ErrorType": "Validation Error"`). The skill's per-metric isolation pattern handles this correctly in practice, but skill authors should inspect JSON output rather than relying on exit codes.
+All core building blocks work. One behavioral note: `aidrin run` exits 1 when the result carries `"ErrorType"` (e.g. `"ErrorType": "Validation Error"`), but exits 0 for a plain `"Error"` result and for a per-metric error inside `batch`. The skill's per-metric isolation pattern handles this correctly in practice; skill authors should inspect JSON output as well as the exit code.
