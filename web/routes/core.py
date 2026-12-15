@@ -78,13 +78,13 @@ def check_inspector_file():
         revision is None or revision == session.get("workspace_input_revision")
     ):
         try:
-            files = workspace_files()
+            entry = next((item for item in workspace_files() if item["id"] == file_id), None)
         except (OSError, ValueError):
-            # An unreadable inventory cannot confirm this tab; reloading the
-            # Inspector recovers the same way its GET handler does.
+            # An inventory the confinement guard rejects means this tab's selection
+            # is stale, not that the server broke. This hook runs before every
+            # request, so letting the error escape would 500 the whole Inspector.
             file_upload_time_log.warning("Workspace inventory could not be loaded", exc_info=True)
-            files = []
-        entry = next((item for item in files if item["id"] == file_id), None)
+            entry = None
         if entry and available_workspace_file(entry):
             return None
     message = "The active file changed or expired. Reload the Inspector and try again."
@@ -425,9 +425,7 @@ def clear_file():
             except Exception as e:
                 file_upload_time_log.warning("Failed to cancel Globus tasks on clear: %s", e)
 
-    # Capture this session's own files before clearing the session.
     clear_workspace_uploads()
-    owned_files = session.get("owned_files", [])
 
     # State that belongs to the user rather than to the dataset being cleared,
     # so it survives starting a new configuration. Globus sign-out has its own
@@ -443,14 +441,6 @@ def clear_file():
     session.clear()
 
     session.update(preserved)
-
-    try:
-        for file_path in owned_files:
-            if file_path and os.path.isfile(file_path):
-                os.remove(file_path)
-    except Exception:
-        file_upload_time_log.error("File Clear Failure: Unable to clear files", exc_info=True)
-        return jsonify({"success": False, "error": "An internal error occurred"}), 500
 
     return redirect(url_for("core.inspector"))
 
