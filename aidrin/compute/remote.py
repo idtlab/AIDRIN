@@ -13,6 +13,20 @@ the endpoint stays cheap and side-effect free.
 """
 
 
+def _zarr_inventory(file_path):
+    """List the arrays in a remote Zarr store so the web panel can offer a picker."""
+    import logging
+
+    from aidrin.file_handling.readers.zarr_reader import zarrReader
+
+    try:
+        inventory = zarrReader(file_path, logging.getLogger(__name__)).inventory()
+    except Exception as exc:
+        return {"success": False, "error": f"{type(exc).__name__}: {exc}"}
+    inventory["success"] = True
+    return inventory
+
+
 def remote_metric_runner(metric_name, file_path, file_name, file_type, **params):
     """Execute an AIDRIN metric on the remote Globus Compute endpoint.
 
@@ -25,6 +39,11 @@ def remote_metric_runner(metric_name, file_path, file_name, file_type, **params)
 
         return summarize_workspace_directory(file_path, params["limit"])
 
+    if metric_name == "file_inventory":
+        if file_type != ".zarr":
+            return {"success": False, "error": f"Inventory is not supported for {file_type!r} files."}
+        return _zarr_inventory(file_path)
+
     # Ensure matplotlib uses non-interactive backend on remote endpoint
     import matplotlib
     matplotlib.use("Agg")
@@ -32,6 +51,9 @@ def remote_metric_runner(metric_name, file_path, file_name, file_type, **params)
     import aidrin
 
     file_info = (file_path, file_name, file_type)
+    # Multi-array stores need the user's array choice; read_file takes it as a 4th element.
+    if params.get("selected_keys"):
+        file_info += (list(params["selected_keys"]),)
 
     def _data_quality():
         """Run selected data quality sub-metrics and bundle results."""
