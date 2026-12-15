@@ -21,7 +21,7 @@ _INTEGER = re.compile(r"[+-]?[0-9]+")
 
 
 class csvReader(BaseFileReader):
-    def read(self, *, nullable=False, allow_integer_metadata=False):
+    def read(self, *, nullable=False, allow_integer_metadata=False, exact_decimals=True):
         delimiter = self._detect_delimiter()
         if not nullable:
             return self._read(self.file_path, delimiter)
@@ -48,7 +48,12 @@ class csvReader(BaseFileReader):
                 token = token.strip()
                 if allow_integer_metadata and _INTEGER.fullmatch(token):
                     rounded_integers |= int(token) != float(value)
-                elif Decimal(token) != Decimal(str(float(value))):
+                    continue
+                exact = Decimal(token)
+                # Without exact_decimals, a fractional token may round to its
+                # nearest double as in the ordinary reader. Integral values
+                # still refuse, since rounded IDs would become false duplicates.
+                if (exact_decimals or exact == exact.to_integral_value()) and exact != Decimal(str(float(value))):
                     raise ValueError(f"CSV column {column!r} contains values that lose numeric precision")
             if rounded_integers:
                 exact_integer_values(frame, create=True)[column] = tuple(

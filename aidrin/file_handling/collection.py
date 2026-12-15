@@ -43,7 +43,7 @@ class CollectionMember:
     def display_name(self):
         return self.name or Path(self.path).name
 
-    def load(self, *, stacked=False, allow_csv_integer_metadata=False):
+    def load(self, *, stacked=False, allow_csv_integer_metadata=False, exact_csv_decimals=True):
         # Reuse the same format aliases as CLI/library calls. Import lazily to
         # avoid a dependency cycle while the metric registry is being imported.
         from aidrin.headless.runners import _normalize_file_type
@@ -57,6 +57,7 @@ class CollectionMember:
                     write_cache=False,
                     nullable_csv=stacked,
                     allow_csv_integer_metadata=allow_csv_integer_metadata,
+                    exact_csv_decimals=exact_csv_decimals,
                 )
         except Exception as exc:
             logger.exception("Collection member read failed: %s", self.id)

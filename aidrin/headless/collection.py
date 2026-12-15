@@ -126,9 +126,13 @@ def run_collection_metrics(files, metrics, mode="independent"):
     datasets = []
     if mode == "stacked":
         # Other collection metrics consume the parsed frame directly and
-        # must reject CSV columns whose values would round together.
+        # must reject CSV integers whose values would round together.
         grouped_only = requests[0][0] == "grouped_time_series" and len(requests) == 1
-        frames = [member.load(stacked=True, allow_csv_integer_metadata=grouped_only) for member in members]
+        # Grouped timing needs exact times. Other metrics accept the nearest
+        # double for excess fractional digits, as single-file reads do.
+        grouped = any(request[0] == "grouped_time_series" for request in requests)
+        frames = [member.load(stacked=True, allow_csv_integer_metadata=grouped_only, exact_csv_decimals=grouped)
+                  for member in members]
         datasets.append(_assess(make_collection_table(members, frames), requests))
     else:
         for member in members:

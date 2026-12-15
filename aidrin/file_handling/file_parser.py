@@ -281,7 +281,7 @@ def _unpack_file_info_extras(file_info):
 
 
 def read_file(file_info, columns=None, loader=None, *, write_cache=True, nullable_csv=False, sample_rows=None,
-              allow_csv_integer_metadata=False):
+              allow_csv_integer_metadata=False, exact_csv_decimals=True):
     """
 
     Parses a given file into pandas Dataframe.
@@ -317,6 +317,10 @@ def read_file(file_info, columns=None, loader=None, *, write_cache=True, nullabl
     allow_csv_integer_metadata: bool, optional
         Allow nullable CSV reads to keep exact integer tokens separately from
         mixed float columns. Use only when all consumers read that metadata.
+    exact_csv_decimals: bool, optional
+        Make nullable CSV reads refuse fractional tokens that a double cannot
+        hold exactly. When False they round to the nearest double, as in the
+        default read path; integral tokens that would round still refuse.
     Returns
     ----------
     pd.Dataframe, None, or str
@@ -417,7 +421,8 @@ def read_file(file_info, columns=None, loader=None, *, write_cache=True, nullabl
         else:
             reader = reader_cls(file_path, file_upload_time_log)
         if nullable_csv and file_type == ".csv":
-            df = reader.read(nullable=True, allow_integer_metadata=allow_csv_integer_metadata)
+            df = reader.read(nullable=True, allow_integer_metadata=allow_csv_integer_metadata,
+                             exact_decimals=exact_csv_decimals)
         else:
             df = reader.read()
         file_upload_time_log.info("File successfully parsed!")

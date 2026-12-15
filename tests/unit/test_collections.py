@@ -421,6 +421,27 @@ def test_stacked_csv_rejects_excess_decimal_precision_but_preserves_round_trip_d
     assert member.load(stacked=True)["x"].tolist() == [0.3066101993807091, 0.1]
 
 
+@pytest.mark.parametrize("metric", ["completeness", "duplicity", "outliers"])
+def test_stacked_csv_reads_excess_fractional_precision_as_doubles_for_non_grouped_metrics(tmp_path, metric):
+    # Excess fractional digits, as written by %.17g or numpy.savetxt, parse
+    # to the nearest double exactly as the single-file reader does.
+    (tmp_path / "a.csv").write_text("v,w\n3.141592653589793238,1\n1.000000000000000056e-01,2\n")
+    (tmp_path / "b.csv").write_text("v,w\n0.5,3\n,4\n")
+    files = [CollectionMember(name, str(tmp_path / f"{name}.csv")) for name in ("a", "b")]
+    result = run_collection_metrics(files, [{"name": metric}], "stacked")
+    assert result["datasets"][0]["status"] == "ok", result["datasets"][0]["errors"]
+
+
+def test_stacked_csv_keeps_strict_precision_when_grouped_time_series_is_requested(tmp_path):
+    path = tmp_path / "a.csv"
+    path.write_text("sensor,time\nA,0.10000000000000001\nA,0.2\n")
+    request = {"name": "grouped_time_series", "parameters": {"group_columns": ["sensor"], "timestamp_column": "time",
+                                                             "expected_cadence": 0.1}}
+    for metrics in ([request], [request, {"name": "completeness"}]):
+        with pytest.raises(ValueError, match="lose numeric precision"):
+            run_collection_metrics([CollectionMember("a", str(path))], metrics, "stacked")
+
+
 def test_numeric_dtype_compatibility_does_not_erase_other_extension_metadata(tmp_path):
     import pyarrow as pa
 
