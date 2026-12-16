@@ -3,7 +3,7 @@
 All notable changes to AIDRIN are documented here. This project loosely follows
 [Keep a Changelog](https://keepachangelog.com/) conventions.
 
-## [Unreleased]
+## [2026.12.1] - 2026-12-16
 
 ### Added
 
