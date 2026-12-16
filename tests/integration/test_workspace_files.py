@@ -245,6 +245,30 @@ def workspace_headers(client):
                 "X-AIDRIN-Workspace-Revision": session["workspace_input_revision"]}
 
 
+@pytest.mark.parametrize("damage", ["truncated", "outside_upload_folder"])
+def test_unreadable_inventory_makes_workspace_requests_stale_not_server_errors(client, tmp_path, damage):
+    import json
+
+    upload(client, ("a.csv", b"x\n1\n2\n"), ("b.csv", b"x\n3\n4\n"))
+    headers = workspace_headers(client)
+    with client.session_transaction() as session:
+        manifest = session["collection_manifest"]
+    with open(manifest, encoding="utf-8") as handle:
+        text = handle.read()
+    if damage == "truncated":
+        text = text[: len(text) // 2]
+    else:
+        entries = json.loads(text)
+        entries[0]["path"] = str(tmp_path / "elsewhere.csv")
+        text = json.dumps(entries)
+    with open(manifest, "w", encoding="utf-8") as handle:
+        handle.write(text)
+
+    response = client.get("/cached-result/data_quality", headers=headers)
+    assert response.status_code == 409
+    assert response.headers["X-AIDRIN-Workspace-Stale"] == "1"
+
+
 def test_input_revision_rejects_reopened_file_tabs_and_old_worker_cache(client, app):
     upload(client, ("a.csv", b"x\n1\n1\n"), ("b.csv", b"x\n2\n3\n"))
     first, second = workspace(client)

@@ -11,6 +11,7 @@ import uuid
 from flask import current_app, session
 from werkzeug.utils import secure_filename
 
+from aidrin.errors import PublicValidationError
 from aidrin.file_handling.file_parser import READER_MAP, clear_frame_cache
 from aidrin.headless.runners import _normalize_file_type
 from web.routes.utils import clear_all_user_cache, confine_to_upload_folder
@@ -272,12 +273,12 @@ def workspace_collection_members(form):
     if form.get("collection_scope") == "all":
         ids = form.getlist("collection_file_order") or list(entries)
         if len(ids) != len(entries) or set(ids) != set(entries):
-            raise ValueError("The uploaded files changed. Reload the Inspector to check all files.")
+            raise PublicValidationError("The uploaded files changed. Reload the Inspector to check all files.")
     else:
         ids = form.getlist("collection_file_id")
         if any(file_id not in entries for file_id in ids):
-            raise ValueError("A selected file is not in this workspace.")
+            raise PublicValidationError("A selected file is not in this workspace.")
     if not ids or len(set(ids)) != len(ids):
-        raise ValueError("Select one or more distinct files from the workspace.")
+        raise PublicValidationError("Select one or more distinct files from the workspace.")
     return [CollectionMember(entry["id"], entry["path"], entry["name"], entry["file_type"])
             for entry in (entries[file_id] for file_id in ids)]
