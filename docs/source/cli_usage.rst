@@ -35,28 +35,28 @@ Most formats (CSV, Parquet, Excel, JSON, NPZ) load as a single table with no ext
 formats below need a few extra notes: some hold several arrays or trees that you choose from, and
 PDC keeps its data on a running server rather than in a file.
 
-ROOT
-~~~~
-
-ROOT (``.root``) files are supported via ``uproot`` (a core dependency). A single-TTree file
-loads like any other tabular format. Array-valued branches (per-event sequences such as
-``vector<float>``) cannot be represented as tabular columns: they are excluded from metrics,
-and the exclusion is disclosed in the summarize output (a ``dropped_columns`` entry, also
-printed by ``--summary``) and in the web readiness report:
+The repository ships samples of these formats in ``examples/sample_data/``, so you can try any of
+them directly:
 
 .. code-block:: bash
 
-   aidrin summarize examples/sample_data/root/sample.root --summary
-   aidrin data-quality examples/sample_data/root/sample.root
-   aidrin run completeness examples/sample_data/root/sample.root
+   aidrin data-quality examples/sample_data/csv/adult.csv
+   aidrin data-quality examples/sample_data/parquet/adult.parquet
+   aidrin data-quality examples/sample_data/xlsx/adult.xlsx
+   aidrin data-quality examples/sample_data/json/adult.json
+   aidrin data-quality examples/sample_data/npz/adult.npz
 
 HDF5 and Zarr
 ~~~~~~~~~~~~~
 
-HDF5 and Zarr stores can hold many arrays, so pick compatible 1D arrays with
+HDF5 and Zarr files typically contain multiple arrays as datasets. A file that holds a single
+table, such as one written by pandas, loads directly. Otherwise, select compatible 1D arrays with
 ``--selected-keys`` (comma-separated paths):
 
 .. code-block:: bash
+
+   aidrin inventory examples/sample_data/h5/adult.h5
+   aidrin data-quality examples/sample_data/h5/adult.h5
 
    aidrin run completeness /path/to/store.zarr --selected-keys age,income
    aidrin summarize /path/to/file.h5 --selected-keys S1/X,S1/Y
@@ -123,8 +123,8 @@ or 1D objects of equal length. Use ``--selected-keys`` to choose objects from th
    aidrin inventory /path/to/census.pdc
    aidrin data-quality /path/to/census.pdc --selected-keys age,income
 
-Trying the bundled adult dataset
-^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+Trying the bundled adult dataset with PDC
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
 To try it on the bundled adult dataset, start a PDC server, load the dataset's numeric columns
 into it, then read them back through the ``adult.pdc`` descriptor next to the script. The
@@ -155,6 +155,21 @@ client binds port 8000), so do not read from PDC in two AIDRIN processes on the 
 once. If your own Python code initializes PDCpy before calling AIDRIN, AIDRIN refuses to read
 through that connection, since PDCpy cannot report which server it is connected to; let AIDRIN
 connect instead.
+
+ROOT
+~~~~
+
+ROOT (``.root``) files are supported via ``uproot`` (a core dependency). A single-TTree file
+loads like any other tabular format. Array-valued branches (per-event sequences such as
+``vector<float>``) cannot be represented as tabular columns: they are excluded from metrics,
+and the exclusion is disclosed in the summarize output (a ``dropped_columns`` entry, also
+printed by ``--summary``) and in the web readiness report:
+
+.. code-block:: bash
+
+   aidrin summarize examples/sample_data/root/sample.root --summary
+   aidrin data-quality examples/sample_data/root/sample.root
+   aidrin run completeness examples/sample_data/root/sample.root
 
 ----
 
