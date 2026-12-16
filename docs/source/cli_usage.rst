@@ -26,25 +26,44 @@ Quick Start
    # Full AI Data Readiness Report (JSON; optional PDF)
    aidrin readiness-report /path/to/sample_dataset.csv -o report.json
 
-ROOT (``.root``) files are supported via ``uproot`` (a core dependency). A single-TTree file
-loads like any other tabular format. Array-valued branches (per-event sequences such as
-``vector<float>``) cannot be represented as tabular columns: they are excluded from metrics,
-and the exclusion is disclosed in the summarize output (a ``dropped_columns`` entry, also
-printed by ``--summary``) and in the web readiness report:
+----
+
+Processing Various File Formats
+-------------------------------
+
+Most formats (CSV, Parquet, Excel, JSON, NPZ) load as a single table with no extra options. The
+formats below need a few extra notes: some hold several arrays or trees that you choose from, and
+PDC keeps its data on a running server rather than in a file.
+
+The repository ships samples of these formats in ``examples/sample_data/``, so you can try any of
+them directly:
 
 .. code-block:: bash
 
-   aidrin summarize examples/sample_data/root/sample.root --summary
-   aidrin data-quality examples/sample_data/root/sample.root
-   aidrin run completeness examples/sample_data/root/sample.root
+   aidrin data-quality examples/sample_data/csv/adult.csv
+   aidrin data-quality examples/sample_data/parquet/adult.parquet
+   aidrin data-quality examples/sample_data/xlsx/adult.xlsx
+   aidrin data-quality examples/sample_data/json/adult.json
+   aidrin data-quality examples/sample_data/npz/adult.npz
 
-   # HDF5 / Zarr: pick compatible 1D arrays (comma-separated paths)
+HDF5 and Zarr
+~~~~~~~~~~~~~
+
+HDF5 and Zarr files typically contain multiple arrays as datasets. A file that holds a single
+table, such as one written by pandas, loads directly. Otherwise, select compatible 1D arrays with
+``--selected-keys`` (comma-separated paths):
+
+.. code-block:: bash
+
+   aidrin inventory examples/sample_data/h5/adult.h5
+   aidrin data-quality examples/sample_data/h5/adult.h5
+
    aidrin run completeness /path/to/store.zarr --selected-keys age,income
    aidrin summarize /path/to/file.h5 --selected-keys S1/X,S1/Y
 
 Local web upload does not accept ``.zarr`` directories; use the CLI or library. Multi-dimensional
-grids are not auto-flattened — select 1D (or a single 2D) arrays only. Unsure whether an HDF5/Zarr
-file is really one table? Run ``aidrin inventory <file>`` first — see :ref:`cli_inventory`. See
+grids are not auto-flattened, so select 1D (or a single 2D) arrays only. Unsure whether an HDF5/Zarr
+file is really one table? Run ``aidrin inventory <file>`` first (see :ref:`cli_inventory`). See
 :ref:`cli_installation` to install Zarr support.
 
 .. _cli_pdc:
@@ -52,10 +71,24 @@ file is really one table? Run ``aidrin inventory <file>`` first — see :ref:`cl
 PDC (Proactive Data Containers)
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-`PDC <https://github.com/hpc-io/pdc>`_ is a high-performance, object-centric data management
-framework that supports flexible, scalable and efficient data movement across diverse memory and
-storage systems. Its data lives in objects on a running PDC server rather than in files, so AIDRIN
-reads it through a small JSON descriptor with the ``.pdc`` extension that names those objects:
+`Proactive Data Containers (PDC) <https://github.com/hpc-io/pdc>`_ is a high-performance, natively
+parallel, object-centric data management framework that supports flexible, scalable and efficient
+data movement across diverse memory and storage systems. PDC maintains data with an *object*
+abstraction. PDC servers manage data movement between memory and storage layers. They also manage
+extensive object metadata to identify the data objects and describe them with user-defined
+attributes. Users operate on objects directly rather than worrying about data stored in files.
+
+PDC has three main abstractions: ``objects``, ``containers``, and ``regions``. *Objects* store the
+data, *containers* are a metadata abstraction for grouping related objects, and *regions* are
+subsets of *objects*. PDC uses the Message Passing Interface (MPI) for data movement in parallel
+environments.
+
+Processing PDC data with AIDRIN
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+AIDRIN reads data objects through a small JSON descriptor with the ``.pdc`` extension that names
+those objects. The following example names three objects belonging to a container named
+``census``:
 
 .. code-block:: json
 
@@ -67,17 +100,20 @@ reads it through a small JSON descriptor with the ``.pdc`` extension that names 
 
 ``objects`` is required. ``container`` is optional and only checked for existence.
 ``pdc_tmpdir`` is the directory holding the server's ``server.cfg``, which ``pdc_server`` writes
-there when it starts (it is the ``PDC_TMPDIR`` the server was started with, so you do not create
-the file yourself); a relative path is resolved against the descriptor's directory, and
-when it is omitted the ``PDC_TMPDIR`` environment variable is used, falling back to PDC's own
-default ``./pdc_tmp``. AIDRIN checks for a reachable server there before connecting and reports
-an error if there is none. PDC does not support Windows.
+there when it starts. Use the same ``PDC_TMPDIR`` the server was started with; you do not need to
+create the file yourself. A relative path is resolved against the descriptor's directory. If
+``pdc_tmpdir`` is omitted, AIDRIN uses the ``PDC_TMPDIR`` environment variable, falling back to
+PDC's own default ``./pdc_tmp``. AIDRIN checks for a reachable server there before connecting and
+reports an error if there is none.
+
+Installing PDCpy and running AIDRIN
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
 AIDRIN reads the objects with `PDCpy <https://github.com/hpc-io/PDCpy>`_, PDC's official Python
 interface. PDCpy compiles against your PDC installation, so install it with ``PDC_DIR`` and
-``MERCURY_DIR`` set and PDC's ``lib`` directory on ``LD_LIBRARY_PATH``. Objects become columns
-under the same rules as Zarr: one object of up to 2 dimensions, or 1D objects of equal length.
-Use ``--selected-keys`` to choose objects from the descriptor.
+``MERCURY_DIR`` set and PDC's ``lib`` directory on ``LD_LIBRARY_PATH``. PDC does not support
+Windows. Objects become columns under the same rules as Zarr: one object of up to 2 dimensions,
+or 1D objects of equal length. Use ``--selected-keys`` to choose objects from the descriptor.
 
 .. code-block:: bash
 
@@ -86,6 +122,9 @@ Use ``--selected-keys`` to choose objects from the descriptor.
    pip install PDCpy
    aidrin inventory /path/to/census.pdc
    aidrin data-quality /path/to/census.pdc --selected-keys age,income
+
+Trying the bundled adult dataset with PDC
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
 To try it on the bundled adult dataset, start a PDC server, load the dataset's numeric columns
 into it, then read them back through the ``adult.pdc`` descriptor next to the script. The
@@ -104,14 +143,33 @@ running, using the same ``PDC_TMPDIR`` in both terminals:
    python examples/sample_data/pdc/load_adult.py
    aidrin data-quality examples/sample_data/pdc/adult.pdc
 
+Logging and limitations
+^^^^^^^^^^^^^^^^^^^^^^^
+
 PDC's own log output goes to stderr, limited to warnings and errors; set ``PDC_DEBUG=1`` to see
 its full INFO logging as well.
 
-``.pdc`` descriptors are CLI/library only; local web upload does not offer them. Only one PDC
-client can run per host at a time unless it is launched with MPI (each non-MPI client binds port
-8000), so do not read from PDC in two AIDRIN processes on the same machine at once. If your own
-Python code initializes PDCpy before calling AIDRIN, AIDRIN refuses to read through that
-connection, since PDCpy cannot report which server it is connected to; let AIDRIN connect instead.
+``.pdc`` descriptors work only in the CLI and the library. The local web upload does not offer
+them. Only one PDC client can run per host at a time unless it is launched with MPI (each non-MPI
+client binds port 8000), so do not read from PDC in two AIDRIN processes on the same machine at
+once. If your own Python code initializes PDCpy before calling AIDRIN, AIDRIN refuses to read
+through that connection, since PDCpy cannot report which server it is connected to; let AIDRIN
+connect instead.
+
+ROOT
+~~~~
+
+ROOT (``.root``) files are supported via ``uproot`` (a core dependency). A single-TTree file
+loads like any other tabular format. Array-valued branches (per-event sequences such as
+``vector<float>``) cannot be represented as tabular columns: they are excluded from metrics,
+and the exclusion is disclosed in the summarize output (a ``dropped_columns`` entry, also
+printed by ``--summary``) and in the web readiness report:
+
+.. code-block:: bash
+
+   aidrin summarize examples/sample_data/root/sample.root --summary
+   aidrin data-quality examples/sample_data/root/sample.root
+   aidrin run completeness examples/sample_data/root/sample.root
 
 ----
 
