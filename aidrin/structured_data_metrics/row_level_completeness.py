@@ -23,10 +23,10 @@ def row_level_completeness(self: Task, required_columns, file_info):
         logger.info("Row-Level Completeness task started")
         df = read_file(file_info)
         if not required_columns:
-            return {"Error": "required_columns must not be empty"}
+            return {"Error": "required_columns must not be empty", "ErrorType": "Validation Error"}
         missing = [c for c in required_columns if c not in df.columns]
         if missing:
-            return {"Error": f"Columns not found in dataset: {missing}"}
+            return {"Error": f"Columns not found in dataset: {missing}", "ErrorType": "Validation Error"}
         if len(df) == 0:
             return {"Error": "Dataset is empty"}
         complete = df[required_columns].dropna().shape[0]

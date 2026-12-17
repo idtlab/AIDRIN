@@ -39,12 +39,12 @@ def duplicity_by_features(self: Task, features, file_info, top_n=10):
     try:
         logger.info("Duplicity by Features task started")
         if not features:
-            return {"Error": "features must not be empty"}
+            return {"Error": "features must not be empty", "ErrorType": "Validation Error"}
 
         df = read_file(file_info)
         missing = [c for c in features if c not in df.columns]
         if missing:
-            return {"Error": f"Columns not found in dataset: {missing}"}
+            return {"Error": f"Columns not found in dataset: {missing}", "ErrorType": "Validation Error"}
         if len(df) == 0:
             return {"Error": "Dataset is empty"}
 

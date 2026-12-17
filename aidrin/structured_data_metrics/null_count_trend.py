@@ -36,7 +36,7 @@ def null_count_trend(self: Task, batch_column, target_columns, file_info):
         logger.info("Null Count Trend task started")
         df = read_file(file_info)
         if batch_column not in df.columns:
-            return {"Error": f"Column not found: {batch_column!r}"}
+            return {"Error": f"Column not found: {batch_column!r}", "ErrorType": "Validation Error"}
 
         # Guard: a per-batch chart only makes sense when there are a manageable
         # number of distinct batch values.  Picking a continuous column (e.g.
@@ -49,12 +49,12 @@ def null_count_trend(self: Task, batch_column, target_columns, file_info):
                 f"too many for a per-batch view. Pick a column with fewer groups "
                 f"(e.g. ingest date, source ID, batch label), or pre-bucket the "
                 f"values."
-            )}
+            ), "ErrorType": "Validation Error"}
 
         if target_columns:
             missing = [c for c in target_columns if c not in df.columns]
             if missing:
-                return {"Error": f"target_columns not in dataset: {missing}"}
+                return {"Error": f"target_columns not in dataset: {missing}", "ErrorType": "Validation Error"}
             cols = list(target_columns)
         else:
             cols = [c for c in df.columns if c != batch_column]

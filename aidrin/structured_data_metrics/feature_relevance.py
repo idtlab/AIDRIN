@@ -51,7 +51,8 @@ def data_cleaning(self: Task, cat_cols, num_cols, target_col, file_info):
         except Exception as e:
             logger.error("Error reading file: %s", e)
             return {
-                "Error": "Failed to read the file. Please check the file path and type."
+                "Error": "Failed to read the file. Please check the file path and type.",
+                "ErrorType": "Processing Error",
             }
 
         # Filter DataFrame to include only the specified columns
@@ -61,12 +62,13 @@ def data_cleaning(self: Task, cat_cols, num_cols, target_col, file_info):
         # Check if all columns exist
         missing_columns = [col for col in selected_columns if col not in df.columns]
         if missing_columns:
-            return {"Error": f"Columns not found in dataset: {missing_columns}"}
+            return {"Error": f"Columns not found in dataset: {missing_columns}", "ErrorType": "Validation Error"}
 
         # Validate that at least some features are selected
         if not cat_cols and not num_cols:
             return {
-                "Error": "No features selected for analysis. Please select at least one categorical or numerical feature from the checkboxes above."
+                "Error": "No features selected for analysis. Please select at least one categorical or numerical feature from the checkboxes above.",
+                "ErrorType": "Validation Error",
             }
 
         df_filtered = df[selected_columns].copy()
@@ -108,7 +110,7 @@ def data_cleaning(self: Task, cat_cols, num_cols, target_col, file_info):
                 logger.debug("One-hot encoding completed: DataFrame now has %d columns", df_filtered.shape[1])
             except Exception as e:
                 logger.error("Error during one-hot encoding: %s", e)
-                return {"Error": f"One-hot encoding failed: {str(e)}"}
+                return {"Error": f"One-hot encoding failed: {str(e)}", "ErrorType": "Processing Error"}
         else:
             logger.debug("No categorical columns to one-hot encode")
 
@@ -121,7 +123,7 @@ def data_cleaning(self: Task, cat_cols, num_cols, target_col, file_info):
                 logger.debug("Target column %r encoded successfully", target_col)
             except Exception as e:
                 logger.error("Error encoding target column: %s", e)
-                return {"Error": f"Target column encoding failed: {str(e)}"}
+                return {"Error": f"Target column encoding failed: {str(e)}", "ErrorType": "Processing Error"}
 
         # Convert to JSON more safely
         try:
@@ -130,14 +132,14 @@ def data_cleaning(self: Task, cat_cols, num_cols, target_col, file_info):
             return result
         except Exception as e:
             logger.error("Error converting to dict: %s", e)
-            return {"Error": f"JSON conversion failed: {str(e)}"}
+            return {"Error": f"JSON conversion failed: {str(e)}", "ErrorType": "Processing Error"}
 
     except SoftTimeLimitExceeded:
         logger.error("Data cleaning task timed out")
         raise Exception("Data Cleaning task timed out.")
     except Exception as e:
         logger.error("Error occurred during data cleaning: %s", e)
-        return {"Error": f"Data cleaning failed: {str(e)}"}
+        return {"Error": f"Data cleaning failed: {str(e)}", "ErrorType": "Processing Error"}
 
 
 @shared_task(bind=True, ignore_result=False)
@@ -171,12 +173,12 @@ def pearson_correlation(self: Task, df_json, target_col) -> dict:
             logger.info("DataFrame reconstructed: shape=%s", df.shape)
         except Exception as e:
             logger.error("Error converting dict to DataFrame: %s", e)
-            return {"Error": f"Failed to convert data: {str(e)}"}
+            return {"Error": f"Failed to convert data: {str(e)}", "ErrorType": "Processing Error"}
 
         # Ensure target column exists
         if target_col not in df.columns:
             logger.error("Target column %r not found. Available: %s", target_col, list(df.columns))
-            return {"Error": f"Target column '{target_col}' not found in the data"}
+            return {"Error": f"Target column '{target_col}' not found in the data", "ErrorType": "Validation Error"}
 
         # Get columns excluding target column
         cols = df.columns.difference([target_col])
@@ -242,7 +244,7 @@ def pearson_correlation(self: Task, df_json, target_col) -> dict:
         raise Exception("Pearson Correlation task timed out.")
     except Exception as e:
         logger.error("Unexpected error in pearson_correlation: %s", e)
-        return {"Error": f"Correlation calculation failed: {str(e)}"}
+        return {"Error": f"Correlation calculation failed: {str(e)}", "ErrorType": "Processing Error"}
 
 
 @shared_task(bind=True, ignore_result=False)

@@ -1021,6 +1021,45 @@ class TestLocalFailuresExitNonZero(unittest.TestCase):
         out, err, code = _run_cli("run", "class-imbalance", self.csv, "nosuchcol")
         self._assert_failed_with_json(out, err, code)
 
+    def test_metric_input_errors_exit_1(self):
+        cases = [
+            ("representation-rate", ("missing",), "missing"),
+            ("statistical-rates", ("label", "missing"), "missing"),
+            ("feature-relevance", ("sex", "missing", "label"), "missing"),
+            ("feature-coverage-ratio", ("--threshold", "1.5"), "threshold"),
+            ("null-count-trend", ("--batch-column", "missing"), "missing"),
+            ("temporal-completeness", ("--timestamp-column", "age"), "numeric"),
+            ("row-level-completeness", ("--required-columns", "missing"), "missing"),
+            ("duplicity-by-features", ("--duplicate-columns", "missing"), "missing"),
+        ]
+        for metric, args, message in cases:
+            with self.subTest(metric=metric):
+                out, err, code = _run_cli("run", metric, self.csv, *args)
+                self.assertEqual(code, 1, err)
+                self.assertEqual(json.loads(out)["ErrorType"], "Validation Error")
+                self.assertIn("Error: Validation Error:", err)
+                self.assertIn(message, err)
+
+    def test_outliers_processing_failure_exits_1(self):
+        with patch("aidrin.structured_data_metrics.outliers.read_file", return_value=None):
+            out, err, code = _run_cli("run", "outliers", self.csv)
+        self.assertEqual(code, 1)
+        self.assertEqual(json.loads(out)["ErrorType"], "Processing Error")
+        self.assertIn("Error: Processing Error:", err)
+
+    def test_metrics_that_cannot_score_exit_0(self):
+        csv = _write_csv(pd.DataFrame({"group": ["a", "b"], "empty": [None, None]}))
+        try:
+            for metric, args in [("outliers", ()), ("representation-rate", ("empty",))]:
+                with self.subTest(metric=metric):
+                    out, err, code = _run_cli("run", metric, csv, *args)
+                    self.assertEqual(code, 0, err)
+                    result = json.loads(out)
+                    self.assertIn("Error", result)
+                    self.assertNotIn("ErrorType", result)
+        finally:
+            _clean(csv)
+
     def test_run_error_result_exits_1(self):
         with patch("aidrin.headless.api.run_metric", return_value=self.ERROR_RESULT):
             out, err, code = _run_cli("run", "completeness", self.csv)
