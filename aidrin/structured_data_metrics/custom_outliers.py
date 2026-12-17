@@ -34,7 +34,36 @@ def calculate_custom_outliers(
     stop_after_outliers=False,
     max_export_rows=10000,
 ):
-    """Flag values that fail custom valid-value rules over iterator targets."""
+    """Flag values that fail custom valid-value rules over iterator targets.
+
+    Parameters
+    ----------
+    file_info : tuple
+        ``(file_path, file_name, file_type)`` describing the dataset to read.
+    rules : list of dict
+        Non-empty list of custom rule definitions using criteria tree syntax.
+    max_outliers : int, default 100
+        Maximum outlier preview items recorded per target.
+    scan_limit : int, optional
+        Optional maximum number of values scanned per target.
+    stop_after_outliers : bool, default False
+        Whether to stop scanning a target as soon as ``max_outliers`` hits are
+        collected.
+    max_export_rows : int, default 10000
+        Maximum outlier rows retained per target for export.
+
+    Returns
+    -------
+    dict
+        ``{"Rule summaries": dict, "Outlier preview": dict,
+        "Outlier export": dict}``, plus ``"HDF5 aggregates"`` and ``"Errors"``
+        when applicable.
+
+    Raises
+    ------
+    ValueError
+        If ``rules`` or integer limit arguments fail validation.
+    """
     validated = _validate_rules(rules)
     max_outliers = _validate_cap(max_outliers, 100, "max_outliers")
     scan_limit = _validate_optional_non_negative_int(scan_limit, "scan_limit")
@@ -124,6 +153,34 @@ def custom_outliers(
     stop_after_outliers=False,
     max_export_rows=10000,
 ):
+    """Celery task wrapper around :func:`calculate_custom_outliers`.
+
+    Parameters
+    ----------
+    file_info : tuple
+        ``(file_path, file_name, file_type)`` describing the dataset to read.
+    rules : list of dict
+        Non-empty list of custom rule definitions using criteria tree syntax.
+    max_outliers : int, default 100
+        Maximum outlier preview items recorded per target.
+    scan_limit : int, optional
+        Optional maximum number of values scanned per target.
+    stop_after_outliers : bool, default False
+        Whether to stop scanning once ``max_outliers`` hits are collected.
+    max_export_rows : int, default 10000
+        Maximum outlier rows retained per target for export.
+
+    Returns
+    -------
+    dict
+        Custom outlier evaluation payload returned by
+        :func:`calculate_custom_outliers`.
+
+    Raises
+    ------
+    ValueError
+        If ``rules`` or integer limit arguments fail validation.
+    """
     return calculate_custom_outliers(
         file_info,
         rules,
