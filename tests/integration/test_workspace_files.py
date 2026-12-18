@@ -413,3 +413,100 @@ def test_unreachable_inventory_path_is_stale_not_a_server_error(client):
     response = client.get("/workspace/summary", headers={"X-AIDRIN-Workspace-File": file_id})
     assert response.status_code == 409
     assert response.headers["X-AIDRIN-Workspace-Stale"] == "1"
+
+
+@pytest.mark.parametrize("mode", ["independent", "stacked"])
+def test_collection_data_quality_hides_server_paths_for_unreadable_hdf5(client, app, tmp_path, caplog, mode):
+    import json
+    import os
+    from pathlib import Path
+
+    h5py = pytest.importorskip("h5py")
+    h5_path = tmp_path / "multi.h5"
+    with h5py.File(h5_path, "w") as handle:
+        handle["x"] = [1, 2]
+        handle["y"] = [3, 4, 5]
+
+    assert upload(client, ("good.csv", b"x\n1\n2\n"), ("multi.h5", h5_path.read_bytes())).status_code == 302
+    with client.session_transaction() as session:
+        manifest = json.loads(Path(session["collection_manifest"]).read_text(encoding="utf-8"))
+    stored_path = next(entry["path"] for entry in manifest if entry["name"] == "multi.h5")
+    stored_name = os.path.basename(stored_path)
+    upload_folder = str(app.config["UPLOAD_FOLDER"])
+
+    caplog.clear()
+    response = data_quality(
+        client, duplicity="yes", collection_scope="all", collection_mode=mode,
+    )
+    payload = json.dumps(response)
+    assert upload_folder not in payload
+    assert stored_name not in payload
+    assert "aidrin inventory" not in payload
+    assert stored_name in caplog.text
+
+    collection = response["Cross-file Data Quality"]
+    if mode == "independent":
+        assert [dataset["status"] for dataset in collection["datasets"]] == ["ok", "error"]
+        assert "multiple datasets" in collection["datasets"][1]["errors"]["input"]
+    else:
+        assert "multiple datasets" in collection["Error"]
+
+
+def test_collection_metric_errors_hide_raw_exceptions_but_preserve_public_validation(client, caplog, monkeypatch):
+    import aidrin.headless.api as headless_api
+    from aidrin.errors import PublicValidationError
+
+    upload(client, ("a.csv", b"x\n1\n2\n"))
+    secret = "secret-detail-/srv/aidrin/private"
+
+    def _fail_internal(*_args, **_kwargs):
+        raise ValueError(secret)
+
+    monkeypatch.setattr(headless_api, "run_metric", _fail_internal)
+    caplog.clear()
+    result = data_quality(client, duplicity="yes", collection_scope="all", collection_mode="independent")
+    err = result["Cross-file Data Quality"]["datasets"][0]["errors"]["duplicity"]
+    assert secret not in err
+    assert secret in caplog.text
+
+    public_msg = "Choose Numeric time or Date and time to continue."
+
+    def _fail_public(*_args, **_kwargs):
+        raise PublicValidationError(public_msg)
+
+    monkeypatch.setattr(headless_api, "run_metric", _fail_public)
+    result = data_quality(client, duplicity="yes", collection_scope="all", collection_mode="independent")
+    assert result["Cross-file Data Quality"]["datasets"][0]["errors"]["duplicity"] == public_msg
+
+
+def test_collection_custom_loader_error_strips_stored_filename_and_cli_keeps_detail(tmp_path):
+    from aidrin.file_handling.collection import CollectionMember
+    from aidrin.file_handling.custom_loader import CustomLoaderError
+    from aidrin.headless.collection import run_collection_metrics
+    from web.routes.metrics import _public_collection_input_error
+
+    h5py = pytest.importorskip("h5py")
+    h5_path = tmp_path / "abc123_multi.h5"
+    with h5py.File(h5_path, "w") as handle:
+        handle["x"] = [1, 2]
+        handle["y"] = [3, 4, 5]
+
+    member = CollectionMember("m1", str(h5_path), "multi.h5", ".h5")
+    cli_result = run_collection_metrics([member], [{"name": "duplicity"}], mode="independent")
+    assert "aidrin inventory" in cli_result["datasets"][0]["errors"]["input"]
+    assert str(h5_path) in cli_result["datasets"][0]["errors"]["input"]
+    with pytest.raises(ValueError, match="aidrin inventory"):
+        run_collection_metrics([member], [{"name": "duplicity"}], mode="stacked")
+
+    raw_loader = CustomLoaderError(
+        "Custom loader 'custom_loader_0123456789abcdef0123456789abcdef.py:load' failed on abc123_multi.h5. "
+        "Original error: secret /srv/path"
+    )
+    try:
+        raise ValueError("wrapped") from raw_loader
+    except ValueError as wrapped_exc:
+        sanitized = _public_collection_input_error(member, wrapped_exc)
+    assert "abc123_multi.h5" not in sanitized
+    assert "0123456789abcdef" not in sanitized
+    assert "secret /srv/path" not in sanitized
+    assert "multi.h5" in sanitized
