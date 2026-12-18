@@ -33,11 +33,25 @@ globus_bp = Blueprint("globus", __name__, url_prefix="/globus")
 
 NEGOTIATION_TTL_SECONDS = 300
 DEFAULT_ENDPOINT_PROBE_TIMEOUT = 30.0
+MAX_SELECTED_KEYS = 500
 FILE_REFERENCE_CAPABILITY = "file_reference_validation_v1"
 FILE_REFERENCE_UPGRADE_MESSAGE = (
     "File-reference validation is unavailable on this endpoint. Upgrade AIDRIN "
     "in every Globus Compute worker environment and restart the endpoint."
 )
+
+
+def _valid_selected_keys(value):
+    """Return ``(keys, error)`` for the array paths a user picked on a remote store."""
+    if value is None:
+        return [], None
+    if (
+        not isinstance(value, list)
+        or len(value) > MAX_SELECTED_KEYS
+        or not all(isinstance(key, str) and key.strip() and len(key) <= 1024 for key in value)
+    ):
+        return None, "selected_keys must be a list of non-empty strings"
+    return [key.strip() for key in value], None
 
 
 def _negotiation_fingerprint(record):
@@ -408,6 +422,10 @@ def submit():
         "metric_name": "completeness",
         "params": { ... optional metric-specific parameters ... }
     }
+
+    For multi-array stores (``.zarr``, ``.h5``), ``params["selected_keys"]`` is the list of
+    array paths to read. It is remembered for the loaded file, so later metric submissions
+    for the same file reuse it; an empty list clears it.
     """
     if not session.get("globus_authenticated"):
         return jsonify({"error": "Not authenticated with Globus"}), 401
@@ -438,11 +456,26 @@ def submit():
     if metric_name == "workspace_directory":
         return jsonify({"error": "Use the workspace directory import route."}), 400
 
+    from aidrin.file_handling.file_parser import _SELECTION_FILE_TYPES
+
+    selects_keys = file_type in _SELECTION_FILE_TYPES
+    selected_keys = []
+    if selects_keys:
+        if "selected_keys" in params:
+            selected_keys, error = _valid_selected_keys(params["selected_keys"])
+            if error:
+                return jsonify({"error": error}), 400
+        elif session.get("globus_file_path") == file_path and session.get("globus_endpoint_id") == endpoint_id:
+            selected_keys = session.get("globus_selected_keys") or []
+    params = {key: value for key, value in params.items() if key != "selected_keys"}
+    if selected_keys:
+        params["selected_keys"] = selected_keys
+
     task_id = None
     try:
         # Check cache for summary_statistics first (avoid redundant remote
         # calls, including the endpoint negotiation probe, on page reload)
-        if metric_name == "summary_statistics":
+        if metric_name == "summary_statistics" and not selected_keys:
             cache_key = f"globus_summary:{endpoint_id}:{file_path}"
             cached = current_app.TEMP_RESULTS_CACHE.get(cache_key)
             if cached and cached.get("data"):
@@ -484,9 +517,16 @@ def submit():
 
         from web.routes.workspace_files import add_globus_files, activate_workspace_file
 
-        entry = add_globus_files(endpoint_id, [{"path": file_path, "name": file_name, "file_type": file_type}])
+        remote_file = {"path": file_path, "name": file_name, "file_type": file_type}
+        if selects_keys:
+            remote_file["selected_keys"] = selected_keys
+        entry = add_globus_files(endpoint_id, [remote_file])
         if session.get("active_workspace_file_id") != entry["id"]:
             activate_workspace_file(entry)
+        if selected_keys:
+            session["globus_selected_keys"] = selected_keys
+        else:
+            session.pop("globus_selected_keys", None)
 
         task_id = submit_metric(
             client, endpoint_id, metric_name,

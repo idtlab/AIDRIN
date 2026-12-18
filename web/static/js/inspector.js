@@ -3663,6 +3663,10 @@ function loadGlobusDataset() {
       }
       // Step 2: endpoint is compatible — proceed to load the dataset.
       if (loadBtn) _globusBtnLoading(loadBtn, "Connecting...");
+      if (fileType === ".zarr") {
+        _selectGlobusZarrArrays(endpointId, filePath, fileName, fileType);
+        return;
+      }
       _submitGlobusDataset(endpointId, filePath, fileName, fileType);
     })
     .catch((err) => {
@@ -3672,8 +3676,68 @@ function loadGlobusDataset() {
     });
 }
 
+// List the arrays in a remote Zarr store on the endpoint. A store with several
+// arrays needs the user's choice before any metric can read it.
+function _selectGlobusZarrArrays(endpointId, filePath, fileName, fileType) {
+  fetchWorkspaceDataset("/globus/submit", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      endpoint_id: endpointId,
+      file_path: filePath,
+      file_name: fileName,
+      file_type: fileType,
+      metric_name: "file_inventory",
+      params: {},
+    }),
+  })
+    .then((r) => r.json())
+    .then((data) => {
+      if (data.error) throw new Error(data.error);
+      return pollGlobusCustomOutlierTargets(data.task_id);
+    })
+    .then((inv) => {
+      if (!inv?.success) {
+        throw new Error(
+          inv?.error || "Failed to read the Zarr store on the endpoint",
+        );
+      }
+      if (inv.type !== "multi_dataset" || !inv.datasets?.length) {
+        // A single array (or flat compatible arrays) needs no selection.
+        _submitGlobusDataset(endpointId, filePath, fileName, fileType, []);
+        return;
+      }
+      _reEnableGlobusForm();
+      const picker = document.getElementById("globus-zarr-picker");
+      picker.classList.remove("hidden");
+      renderHdf5DatasetPicker(picker, {
+        datasets: inv.datasets,
+        groups: inv.groups || [],
+        message:
+          "This Zarr store contains multiple arrays. Select the arrays to analyze.",
+        on_select: (paths) => {
+          _globusBtnLoading(
+            document.getElementById("hdf5-load-selected"),
+            "Connecting...",
+          );
+          _submitGlobusDataset(endpointId, filePath, fileName, fileType, paths);
+        },
+      });
+    })
+    .catch((err) => {
+      _reEnableGlobusForm();
+      if (typeof showToast === "function") showToast(err.message, "error");
+    });
+}
+
 // Submit the initial metric once the endpoint has been verified compatible.
-function _submitGlobusDataset(endpointId, filePath, fileName, fileType) {
+function _submitGlobusDataset(
+  endpointId,
+  filePath,
+  fileName,
+  fileType,
+  selectedKeys,
+) {
   if (typeof showToast === "function")
     showToast("Connecting to remote endpoint...", "info");
 
@@ -3686,7 +3750,7 @@ function _submitGlobusDataset(endpointId, filePath, fileName, fileType) {
       file_name: fileName,
       file_type: fileType,
       metric_name: "completeness",
-      params: {},
+      params: selectedKeys ? { selected_keys: selectedKeys } : {},
     }),
   })
     .then((r) => r.json())
@@ -7198,7 +7262,7 @@ function renderHdf5DatasetPicker(container, data) {
       container.querySelectorAll(".hdf5-dataset-checkbox:checked"),
     ).map((cb) => cb.value);
     if (paths.length === 0) return;
-    selectHdf5Datasets(paths);
+    (data.on_select || selectHdf5Datasets)(paths);
   });
 
   syncHdf5PickerState();

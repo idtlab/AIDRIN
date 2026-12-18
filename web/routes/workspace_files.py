@@ -19,7 +19,7 @@ from web.routes.utils import clear_all_user_cache, confine_to_upload_folder
 
 logger = logging.getLogger(__name__)
 _LOCAL_DATASET_KEYS = ("uploaded_file_path", "uploaded_file_name", "uploaded_file_type", "custom_loader_spec", "selected_keys", "column_roles")
-_REMOTE_DATASET_KEYS = ("globus_file_path", "globus_file_name", "globus_file_type")
+_REMOTE_DATASET_KEYS = ("globus_file_path", "globus_file_name", "globus_file_type", "globus_selected_keys")
 
 
 @contextmanager
@@ -166,6 +166,8 @@ def add_globus_files(endpoint_id, files):
             if key in known:
                 if "summary" in file:
                     known[key]["summary"] = file["summary"]
+                if "selected_keys" in file:
+                    known[key]["selected_keys"] = file["selected_keys"]
             else:
                 entry = {**file, "summary": file.get("summary", {}), "id": uuid.uuid4().hex, "source": "globus", "endpoint_id": endpoint_id}
                 known[key] = entry
@@ -205,6 +207,8 @@ def activate_workspace_file(entry):
         session["globus_file_path"] = entry["path"]
         session["globus_file_name"] = entry["name"]
         session["globus_file_type"] = entry["file_type"]
+        if entry.get("selected_keys"):
+            session["globus_selected_keys"] = entry["selected_keys"]
     else:
         session["uploaded_file_path"] = entry["path"]
         session["uploaded_file_name"] = entry["name"]
