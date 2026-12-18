@@ -40,7 +40,6 @@ def calculate_representation_rate(self: Task, columns, file_info):
     logger.info("Representation Rate task started: %d columns", len(columns))
     dataframe = read_file(file_info)
     representation_rate_info = {}
-    
     try:
         for column in columns:
             # Drop rows with NaN values
