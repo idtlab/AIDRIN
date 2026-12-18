@@ -5,6 +5,9 @@ import logging
 import matplotlib.pyplot as plt
 from celery import Task, shared_task
 from celery.exceptions import SoftTimeLimitExceeded
+from itertools import combinations
+
+from aidrin.constants import FAIRNESS_SENSITIVE_MAX_UNIQUE
 
 from aidrin.file_handling.file_parser import read_file
 
@@ -37,32 +40,28 @@ def calculate_representation_rate(self: Task, columns, file_info):
     logger.info("Representation Rate task started: %d columns", len(columns))
     dataframe = read_file(file_info)
     representation_rate_info = {}
-    processed_keys = set()  # Using a set to track processed pairs
-    x_tick_keys = []
+    
     try:
         for column in columns:
             # Drop rows with NaN values
             column_series = dataframe[column].dropna()
             value_counts = column_series.value_counts(normalize=True)
 
-            for attribute_value1 in value_counts.index:
-                for attribute_value2 in value_counts.index:
-                    if attribute_value1 != attribute_value2:
-                        # Check if the pair has been processed or its reverse
-                        pair = f"{attribute_value1} vs {attribute_value2}"
-                        reverse_pair = f"{attribute_value2} vs {attribute_value1}"
+            n_unique = len(value_counts)
+            if n_unique > FAIRNESS_SENSITIVE_MAX_UNIQUE:
+                return {
+                    "Error": (
+                        f"Representation rate is intended for categorical "
+                        f"sensitive attributes: column '{column}' has "
+                        f"{n_unique} distinct values (max "
+                        f"{FAIRNESS_SENSITIVE_MAX_UNIQUE})."
+                    )
+                }
 
-                        if pair in processed_keys or reverse_pair in processed_keys:
-                            continue
-
-                        probability_ratio = (
-                            value_counts[attribute_value1]
-                            / value_counts[attribute_value2]
-                        )
-                        key = f"Column: '{column}', Probability ratio for '{attribute_value1}' to '{attribute_value2}'"
-                        x_tick_keys.append(f"{attribute_value1} vs {attribute_value2}")
-                        processed_keys.add(pair)  # Mark the pair as processed
-                        representation_rate_info[key] = probability_ratio
+            for value_a, value_b in combinations(value_counts.index, 2):
+                probability_ratio = value_counts[value_a] / value_counts[value_b]
+                key = f"Column: '{column}', Probability ratio for '{value_a}' to '{value_b}'"
+                representation_rate_info[key] = probability_ratio
 
         logger.info("Representation Rate task completed: %d ratios computed", len(representation_rate_info))
         return representation_rate_info
@@ -102,6 +101,15 @@ def create_representation_rate_vis(self: Task, columns, file_info):
             column_series = dataframe[column].dropna()
             len(column_series)
             value_counts = column_series.value_counts(normalize=True)
+            if len(value_counts) > FAIRNESS_SENSITIVE_MAX_UNIQUE:
+                return {
+                    "Error": (
+                        f"Representation rate is intended for categorical "
+                        f"sensitive attributes: column '{column}' has "
+                        f"{len(value_counts)} distinct values (max "
+                        f"{FAIRNESS_SENSITIVE_MAX_UNIQUE})."
+                    )
+                }
 
             # Proportions as percentages
             proportions = value_counts.sort_values(ascending=True)
