@@ -18,7 +18,7 @@ from flask import (
     url_for,
 )
 from aidrin.errors import PublicValidationError
-from aidrin.file_handling.custom_loader import using_builtin_readers
+from aidrin.file_handling.custom_loader import CustomLoaderError, using_builtin_readers
 from aidrin.file_handling.file_parser import read_file, using_loaded_table
 from aidrin.file_handling.file_reference_policy import (
     allowed_roots,
@@ -87,7 +87,9 @@ from aidrin.structured_data_metrics.representation_rate import (
 from aidrin.structured_data_metrics.statistical_rate import calculate_statistical_rates
 from web.routes.grouped_interval import detect_grouped_timing, preview_grouped_columns
 from web.routes.utils import (
+    _friendly_read_error,
     dataset_cache_identity,
+    describe_loader_error,
     build_file_info,
     load_dataframe,
     confine_to_upload_folder,
@@ -158,9 +160,52 @@ def _data_quality_collection_requests(selected, form):
     return [{"name": name} for name in selected if name in {"completeness", "duplicity", "outliers"}]
 
 
+def _public_collection_input_error(member, exc):
+    if isinstance(exc, PublicValidationError):
+        return exc.public_message
+    label = member.name or "Selected file"
+    cause = exc.__cause__
+    loader_exc = exc if isinstance(exc, CustomLoaderError) else cause if isinstance(cause, CustomLoaderError) else None
+    if loader_exc is not None:
+        metric_time_log.error(
+            "Collection custom loader read failed for %s: %s",
+            member.id,
+            loader_exc,
+            exc_info=(type(loader_exc), loader_exc, loader_exc.__traceback__),
+        )
+        return f"{label}: {describe_loader_error(loader_exc, member.path, label)}"
+    metric_time_log.warning(
+        "Collection member read failed for %s: %s",
+        member.id,
+        exc,
+        exc_info=(type(exc), exc, exc.__traceback__),
+    )
+    raw = str(cause) if cause is not None else str(exc)
+    file_info = (member.path, label, member.file_type)
+    return f"{label}: {_friendly_read_error(raw, file_info)}"
+
+
+def _public_collection_metric_error(metric_name, exc):
+    if isinstance(exc, PublicValidationError):
+        return exc.public_message
+    metric_time_log.warning(
+        "Collection metric '%s' failed: %s",
+        metric_name,
+        exc,
+        exc_info=(type(exc), exc, exc.__traceback__),
+    )
+    return "This metric could not be computed for the selected data."
+
+
 def _run_data_quality_collection(form, requests):
     members = workspace_collection_members(form)
-    return run_collection_metrics(members, requests, mode=form.get("collection_mode", "independent"))
+    return run_collection_metrics(
+        members,
+        requests,
+        mode=form.get("collection_mode", "independent"),
+        format_input_error=_public_collection_input_error,
+        format_metric_error=_public_collection_metric_error,
+    )
 
 
 def _grouped_sequence_parameters(form):
@@ -274,15 +319,23 @@ def data_quality():
                     selected.remove("grouped time series")
                     try:
                         grouped_request = _grouped_collection_request(form)
-                    except ValueError as exc:
-                        final_dict["Grouped Time Series"] = {"Error": str(exc)}
+                    except PublicValidationError as exc:
+                        final_dict["Grouped Time Series"] = {"Error": exc.public_message}
+                    except ValueError:
+                        metric_time_log.warning("Invalid grouped time series request", exc_info=True)
+                        final_dict["Grouped Time Series"] = {
+                            "Error": "Unable to run grouped time series with the selected options."
+                        }
                     else:
                         collection_requests.append(grouped_request)
                 if collection_requests:
                     try:
                         assessment = _run_data_quality_collection(form, collection_requests)
-                    except ValueError as exc:
-                        assessment = {"Error": str(exc)}
+                    except PublicValidationError as exc:
+                        assessment = {"Error": exc.public_message}
+                    except ValueError:
+                        metric_time_log.warning("Collection assessment failed", exc_info=True)
+                        assessment = {"Error": "Unable to read or combine the selected files."}
                     except OSError:
                         metric_time_log.warning("Unable to read workspace inventory", exc_info=True)
                         assessment = {"Error": "Unable to read the uploaded files."}
