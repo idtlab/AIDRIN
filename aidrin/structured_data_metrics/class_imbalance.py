@@ -234,6 +234,29 @@ def imbalance_degree(classes, distance="EU"):
 
 
 def class_distribution_plot(df, column):
+    """Generate a base64-encoded pie chart of class proportions for a column.
+
+    Parameters
+    ----------
+    df : pandas.DataFrame
+        Input dataset containing the target column.
+    column : str
+        Categorical column name with 2 to 50 unique non-null classes and at
+        least 2 non-null rows.
+
+    Returns
+    -------
+    str
+        Base64-encoded PNG image of the class distribution pie chart.
+
+    Raises
+    ------
+    ValueError
+        If ``df`` is ``None`` or empty, ``column`` is missing or absent, or the
+        class count is outside ``[2, 50]``.
+    Exception
+        If figure creation/encoding fails or the Celery soft time limit expires.
+    """
     try:
         # Validate input parameters
         if df is None or df.empty:
@@ -349,6 +372,25 @@ def class_distribution_plot(df, column):
 
 # imbalance degree calculation with default distance metric to be Euclidean
 def calc_imbalance_degree(df, column, dist_metric='EU'):
+    """Calculate the multi-class Imbalance Degree for a target column.
+
+    Parameters
+    ----------
+    df : pandas.DataFrame
+        Input dataset containing the target column.
+    column : str
+        Categorical target column with 2 to 50 distinct non-null classes.
+    dist_metric : str, default 'EU'
+        Distance metric passed to :func:`imbalance_degree` (one of ``'EU'``,
+        ``'CH'``, ``'KL'``, ``'HE'``, ``'TV'``, or ``'CS'``).
+
+    Returns
+    -------
+    dict
+        ``{"Imbalance Degree score": float, "Description": str}`` on success,
+        or ``{"Error": str, "ErrorType": str}`` when validation or computation
+        fails.
+    """
     res = {}
 
     try:

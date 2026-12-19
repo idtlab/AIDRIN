@@ -10,6 +10,19 @@ from aidrin.file_handling.file_parser import read_file
 
 @shared_task(bind=True, ignore_result=False)
 def summary_histograms(self: Task, file_info):
+    """Generate base64-encoded KDE density plots for all numerical columns.
+
+    Parameters
+    ----------
+    file_info : tuple
+        ``(file_path, file_name, file_type)`` describing the dataset to read.
+
+    Returns
+    -------
+    dict
+        Mapping of ``"<column>_light"`` to base64-encoded PNG images rendered
+        with transparent backgrounds for each numerical column.
+    """
     df = read_file(file_info)
 
     # Ensure DataFrame columns are strings to avoid numpy array issues

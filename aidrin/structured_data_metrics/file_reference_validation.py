@@ -344,6 +344,40 @@ def calculate_file_reference_validation(
     allowed_roots=None,
     target_match="exact",
 ):
+    """Validate dataset string/bytes values as local regular file references.
+
+    Parameters
+    ----------
+    file_info : tuple or list
+        Dataset descriptor whose first item is the dataset file path.
+    path_targets : str or iterable of str
+        Target column names, HDF5 dataset paths, or regex patterns to inspect.
+    base_dir : str or os.PathLike, optional
+        Directory used to resolve relative path references. Defaults to the
+        parent directory of ``file_info[0]``.
+    max_results : int, default 100
+        Maximum entries retained in ``"Invalid references"`` and
+        ``"File metadata"`` (``0`` disables truncation).
+    scan_limit : int, optional
+        Maximum candidate values scanned across selected targets.
+    allowed_roots : iterable of str or os.PathLike, optional
+        Optional directory allowlist constraining ``base_dir`` and resolved
+        reference targets.
+    target_match : str, default "exact"
+        Target matching mode (``"exact"`` or ``"regex"``).
+
+    Returns
+    -------
+    dict
+        ``{"Description": str, "Summary": dict, "Target summaries": dict,
+        "Invalid references": list, "File metadata": list, "Errors": list}``.
+
+    Raises
+    ------
+    ValueError
+        If ``file_info``, ``path_targets``, ``target_match``, directory paths,
+        integer caps, or regex patterns are invalid.
+    """
     target_match = _normalize_target_match(target_match)
     path_targets = _normalize_targets(path_targets, target_match)
     max_results = _non_negative_int(max_results, 100, "max_results")
@@ -517,6 +551,40 @@ def file_reference_validation(
     allowed_roots=None,
     target_match="exact",
 ):
+    """Celery task wrapper around :func:`calculate_file_reference_validation`.
+
+    Parameters
+    ----------
+    path_targets : str or iterable of str
+        Target column names, HDF5 dataset paths, or regex patterns to inspect.
+    file_info : tuple or list
+        Dataset descriptor whose first item is the dataset file path.
+    base_dir : str or os.PathLike, optional
+        Directory used to resolve relative path references. Defaults to the
+        parent directory of ``file_info[0]``.
+    max_results : int, default 100
+        Maximum entries retained in ``"Invalid references"`` and
+        ``"File metadata"`` (``0`` disables truncation).
+    scan_limit : int, optional
+        Maximum candidate values scanned across selected targets.
+    allowed_roots : iterable of str or os.PathLike, optional
+        Optional directory allowlist constraining ``base_dir`` and resolved
+        reference targets.
+    target_match : str, default "exact"
+        Target matching mode (``"exact"`` or ``"regex"``).
+
+    Returns
+    -------
+    dict
+        Validation payload returned by
+        :func:`calculate_file_reference_validation`.
+
+    Raises
+    ------
+    ValueError
+        If ``file_info``, ``path_targets``, ``target_match``, directory paths,
+        integer caps, or regex patterns are invalid.
+    """
     return calculate_file_reference_validation(
         file_info,
         path_targets,
