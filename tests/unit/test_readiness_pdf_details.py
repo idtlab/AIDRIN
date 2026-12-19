@@ -2,7 +2,7 @@
 
 import unittest
 
-from web.readiness.pdf_details import (
+from aidrin.report.pdf.pdf_details import (
     _fmt_compact_num,
     build_pdf_section_details,
     prepare_data_quality_details,
