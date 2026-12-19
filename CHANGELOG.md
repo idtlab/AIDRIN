@@ -3,7 +3,7 @@
 All notable changes to AIDRIN are documented here. This project loosely follows
 [Keep a Changelog](https://keepachangelog.com/) conventions.
 
-## [Unreleased]
+## [2026.12.1] - 2026-12-16
 
 ### Added
 
@@ -16,6 +16,27 @@ All notable changes to AIDRIN are documented here. This project loosely follows
   library only. `examples/sample_data/pdc/` loads the adult sample into a PDC
   server, and `tests/unit/test_pdc_live.py` runs against a real server when one
   is available. See the PDC section of the CLI usage docs.
+- **Multi-file workspace and cross-file data quality** (#335). The web
+  Inspector accepts several files at once, more can be added later, and the
+  top bar switches the active file. Batch Overview summarizes the workspace
+  and removes individual files, and a Globus directory can be imported in one
+  step. Completeness, duplicity and outliers can run on all or selected files,
+  either independently or stacked into one table when the files share columns
+  and dtypes. The same collection runner is available as `aidrin collection
+  <config.json>`, `run_collection_metrics` in the Python API, and the
+  `run_file_collection` MCP tool. Single-file checks still use the active
+  file. See the file collections docs.
+- **Grouped time series analysis** (#336). A new Data Quality check audits
+  the timestamps of each series, identified by file or by columns such as
+  station and component, against an expected sample interval. It reports
+  gaps, backward jumps, repeated timestamps, and unexpected row counts or
+  time spans, with the row positions involved. Nothing is sorted, filled or
+  repaired. In the web app it works on one file or a multi-file selection,
+  stacked or independent, and suggests the time column, format and interval
+  from a preview. Also available as `aidrin run grouped-time-series`, through
+  `run_metric("grouped_time_series", ...)`, and the `run_aidrin_metric` MCP
+  tool. Synthetic examples are in `examples/grouped_time_series/`. See the
+  grouped time series docs.
 
 ### Changed (breaking)
 
@@ -27,6 +48,29 @@ All notable changes to AIDRIN are documented here. This project loosely follows
   empty summary. A plain `{"Error": ...}` result (the metric cannot score the
   input) and a per-metric error inside `batch` still exit 0. Scripts that
   relied on the old always-0 exit code need updating.
+
+### Fixed
+
+- **NaN no longer crashes the readiness PDF, `summarize` or outliers** (#348).
+  All three failed with `cannot convert float NaN to integer`.
+  `aidrin readiness-report --pdf-out` now renders a non-finite KPI score as
+  "N/A" with an unknown status. `aidrin summarize` handles all-null
+  categorical columns, common in JSON and Parquet, and reports `freq: 0` for
+  them. The outliers metric leaves numerical columns with no values out of
+  its scores and lists them under `"Columns without values"`, so they no
+  longer turn the overall score into NaN; if no column can be scored, it
+  returns an error. The web and PDF readiness reports note which columns
+  were skipped.
+
+### Security
+
+- **HDF5 reads no longer run code from untrusted files** (#344,
+  GHSA-3r7g-mq96-7hhc). PyTables unpickles certain HDF5 attributes and object
+  values automatically, so opening a crafted `.h5` file could execute
+  arbitrary code. AIDRIN now reads them with a restricted unpickler that
+  rebuilds only value types (dates, timezones, pandas date offsets, numpy
+  scalars and PyTables filters) and refuses and logs anything else. No fixed
+  `tables` release exists yet (3.11.1 is the latest); upgrade once 3.12 ships.
 
 ## [2026.11.1] - 2026-11-13
 
