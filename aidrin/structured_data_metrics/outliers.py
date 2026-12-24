@@ -148,8 +148,8 @@ def outliers(self: Task, file_info, include_visualization=True):
             return out_dict
 
         except Exception as e:
-            logger.error("Outlier detection failed: %s", e)
-            return {"Error": f"Outlier detection failed: {str(e)}"}
+            logger.error("Outlier detection failed: %s", e, exc_info=True)
+            return {"Error": "Outlier detection failed."}
 
     except SoftTimeLimitExceeded:
         logger.error("Outliers task timed out")
