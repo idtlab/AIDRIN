@@ -1247,10 +1247,9 @@ def fairness():
                             "of outcomes categorized as positive and negative across various sensitive groups. "
                             "The user specifies which outcome category is considered \"positive\" for the analysis, "
                             "with all other outcome categories classified as \"negative\". The metric calculates the "
-                            "proportion of outcomes classified as \"positive\" and \"negative\" within each sensitive group."
-                            " A resulting disparity value of True indicates that within a specific sensitive group, "
-                            "the proportion of outcomes classified as \"negative\" exceeds the proportion classified as"
-                            " \"positive\". This metric provides insights into potential disparities in outcome distribution "
+                            "share of all positive outcomes and all negative outcomes attributable to each sensitive group. "
+                            "A disparity value of True indicates that the group's share of negative outcomes exceeds its "
+                            "share of positive outcomes. This metric provides insights into potential disparities in outcome distribution "
                             "across sensitive groups based on the user-defined positive outcome criterion."
                         )
                         final_dict["Conditional Demographic Disparity"] = cdd_dict

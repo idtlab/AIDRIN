@@ -561,6 +561,33 @@ def test_fairness_representation_rate(uploaded_client):
     assert data is not None
 
 
+def test_fairness_conditional_demographic_disparity_numeric_target(client):
+    csv = io.BytesIO(b"outcome,group\n1,A\n1,A\n1,A\n0,A\n0,B\n0,B\n")
+    upload = client.post(
+        "/inspector",
+        data={"file": (csv, "outcomes.csv"), "fileTypeSelector": ".csv"},
+    )
+    assert upload.status_code == 302
+
+    response = client.post(
+        "/fairness?return_type=json",
+        data={
+            "conditional demographic disparity": "yes",
+            "target for conditional demographic disparity": "outcome",
+            "sensitive for conditional demographic disparity": "group",
+            "target value for conditional demographic disparity": "1",
+        },
+    )
+    assert response.status_code == 200
+    result = response.get_json()["Conditional Demographic Disparity"]
+    assert "Error" not in result, result
+    assert result["Disparities"]["A"] == {
+        "proportion_1": 1.0,
+        "proportion_not_1": 0.333,
+        "disparity": "False",
+    }
+
+
 # -------------------------------------------------
 # Class Imbalance metric
 # -------------------------------------------------
