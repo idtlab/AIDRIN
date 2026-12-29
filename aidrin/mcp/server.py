@@ -3,15 +3,17 @@
 from __future__ import annotations
 
 import json
-from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any
 
 from mcp.server import MCPServer
 
 from aidrin.headless.api import (
+    calculate_fair_compliance,
     generate_metric_template,
     list_available_metrics,
+    run_agentic_index,
+    run_agentic_pipeline,
     run_custom_metric_logic,
     run_custom_metric_remedy,
     run_metric,
@@ -52,6 +54,7 @@ def summarize_dataset(
     file_path: str,
     file_type: str | None = None,
     max_features: int | None = None,
+    loader: str | None = None,
     endpoint: str | None = None,
     profile: str | None = None,
 ) -> str:
@@ -68,13 +71,15 @@ def summarize_dataset(
                       and categorical. All column names still appear in 'columns'.
                       If one type has fewer columns than its share, the remainder goes
                       to the other type.
+        loader: Optional custom data loader as path.py:function returning a pandas DataFrame,
+                for formats AIDRIN cannot read natively. Runs local Python: trusted scripts only.
         endpoint: Optional Globus Compute endpoint UUID. When set, the summary runs
                   on that endpoint and file_path must be a path visible there.
         profile: Optional configured endpoint profile name (see list_remote_profiles).
     """
     return _dumps(
         _executor(endpoint, profile).summarize_dataset(
-            file_path, file_type=file_type, max_features=max_features
+            file_path, file_type=file_type, max_features=max_features, loader=loader
         )
     )
 
@@ -82,6 +87,36 @@ def summarize_dataset(
 # ---------------------------------------------------------------------------
 # Built-in metrics
 # ---------------------------------------------------------------------------
+
+
+@mcp_server.tool()
+def list_collection_metrics() -> str:
+    """List metrics supported by the local file-collection pilot and their input modes."""
+    from aidrin.headless.collection import collection_metrics
+    from aidrin.file_handling.collection import SOURCE_COLUMNS
+
+    return _dumps({
+        "metrics": {name: {key: meta[key] for key in ("description", "required_args", "collection_modes")}
+                    | {"source_columns": meta.get("collection_source_columns", ())}
+                    for name, meta in collection_metrics().items()},
+        "source_columns": SOURCE_COLUMNS,
+    })
+
+
+@mcp_server.tool()
+def run_file_collection(files: list[dict[str, Any]], metrics: list[dict[str, Any]], mode: str = "independent") -> str:
+    """Assess explicit server-local files independently or as one stacked table.
+
+    Each file has id, path, optional name and file_type. Each metric request has
+    name, optional parameters, and optional source_columns. Discover supported
+    metrics with list_collection_metrics. Stacking requires identical column
+    names and parsed dtypes and retains file order and row order. Provenance is
+    returned separately. Pass source_columns only for metrics that advertise them.
+    No files are uploaded, discovered, repaired or sent to a remote endpoint.
+    """
+    from aidrin.headless.api import run_collection_metrics
+
+    return _dumps(run_collection_metrics(files, metrics, mode=mode))
 
 
 @mcp_server.tool()
@@ -109,6 +144,7 @@ def list_metrics(category: str | None = None) -> str:
 def run_data_quality_check(
     file_path: str,
     file_type: str | None = None,
+    loader: str | None = None,
     endpoint: str | None = None,
     profile: str | None = None,
 ) -> str:
@@ -119,12 +155,14 @@ def run_data_quality_check(
     Args:
         file_path: Absolute path to the dataset (CSV, Parquet, Excel, HDF5, JSON, NPZ).
         file_type: Optional file-type override (csv, parquet, xlsx, hdf5, json, npz).
+        loader: Optional custom data loader as path.py:function returning a pandas DataFrame,
+                for formats AIDRIN cannot read natively. Runs local Python: trusted scripts only.
         endpoint: Optional Globus Compute endpoint UUID. When set, the metric runs
                   on that endpoint and file_path must be a path visible there.
         profile: Optional configured endpoint profile name (see list_remote_profiles).
     """
     result = _executor(endpoint, profile).run_data_quality(
-        file_path, file_type=file_type, strip_visualizations=True
+        file_path, file_type=file_type, strip_visualizations=True, loader=loader
     )
     return _dumps(result)
 
@@ -158,11 +196,21 @@ def run_aidrin_metric(
     threshold: float | None = None,
     frequency: str | None = None,
     timestamp_column: str | None = None,
+    group_columns: str | None = None,
+    expected_cadence: float | None = None,
+    time_kind: str = "numeric",
+    tolerance: float = 0.0,
+    max_findings: int = 100,
+    expected_count: int | None = None,
+    expected_duration: float | None = None,
     batch_column: str | None = None,
     target_columns: str | None = None,
     path_targets: str | list[str] | None = None,
     base_dir: str | None = None,
     target_match: str = "exact",
+    unit_metadata_json: str | None = None,
+    unit_metadata_file: str | None = None,
+    loader: str | None = None,
     endpoint: str | None = None,
     profile: str | None = None,
     session_id: str | None = None,
@@ -201,12 +249,23 @@ def run_aidrin_metric(
         frequency: Interval frequency for temporal_completeness (default "D").
             One of: min (minute), h (hourly), D (daily), W (weekly),
             ME (month-end), QE (quarter-end), YE (year-end).
-        timestamp_column: Datetime column (temporal_completeness).
+        timestamp_column: Time column (datetime for temporal_completeness).
+        group_columns: Comma-separated sequence keys (grouped_time_series).
+        expected_cadence: Positive interval, numeric input units or datetime seconds.
+        time_kind: numeric elapsed time or datetime, explicitly selected.
+        tolerance: Absolute cadence tolerance, less than half the cadence.
+        max_findings: Per-group detail cap; 0 means unlimited. Counts always cover every row.
+        expected_count: Optional expected rows per group.
+        expected_duration: Optional expected span per group, in cadence units.
         batch_column: Batch/partition column (null_count_trend).
         target_columns: Comma-separated columns to count nulls in (null_count_trend, optional).
         path_targets: Comma-separated exact targets or one regex string. Use a list for multiple regex patterns.
         base_dir: Server-local directory used to resolve relative file references.
         target_match: Interpret path_targets as exact names or full-match regular expressions.
+        unit_metadata_json: Inline canonical sidecar JSON for variable-unit-validation.
+        unit_metadata_file: Execution-host path to a canonical sidecar JSON file.
+        loader: Optional custom data loader as path.py:function returning a pandas DataFrame,
+                for formats AIDRIN cannot read natively. Runs local Python: trusted scripts only.
         endpoint: Optional Globus Compute endpoint UUID. When set, the metric runs
                   on that endpoint and file_path must be a path visible there.
         profile: Optional configured endpoint profile name (see list_remote_profiles).
@@ -238,11 +297,21 @@ def run_aidrin_metric(
             ("threshold", threshold),
             ("frequency", frequency),
             ("timestamp_column", timestamp_column),
+            ("group_columns", group_columns),
+            ("expected_cadence", expected_cadence),
+            ("time_kind", time_kind),
+            ("tolerance", tolerance),
+            ("max_findings", max_findings),
+            ("expected_count", expected_count),
+            ("expected_duration", expected_duration),
             ("batch_column", batch_column),
             ("target_columns", target_columns),
             ("path_targets", path_targets),
             ("base_dir", base_dir),
             ("target_match", target_match),
+            ("unit_metadata_json", unit_metadata_json),
+            ("unit_metadata_file", unit_metadata_file),
+            ("loader", loader),
         ]
         if v is not None
     }
@@ -256,6 +325,33 @@ def run_aidrin_metric(
         strip_visualizations=True,
         save_images=False,
         **kwargs,
+    )
+    return _dumps(result)
+
+
+@mcp_server.tool()
+def verify_variable_units(
+    file_path: str,
+    file_type: str | None = None,
+    unit_metadata_json: str | None = None,
+    unit_metadata_file: str | None = None,
+    endpoint: str | None = None,
+    profile: str | None = None,
+) -> str:
+    """Audit or resolve unit metadata and return the canonical sidecar.
+
+    Provide at most one sidecar source. ``unit_metadata_file`` is resolved on
+    the execution host, including a selected Globus endpoint. With no sidecar,
+    this performs a read-only audit of metadata already associated with the data.
+    """
+    result = _executor(endpoint, profile).run_metric(
+        "variable-unit-validation",
+        file_path,
+        file_type=file_type,
+        unit_metadata_json=unit_metadata_json,
+        unit_metadata_file=unit_metadata_file,
+        strip_visualizations=True,
+        save_images=False,
     )
     return _dumps(result)
 
@@ -300,6 +396,33 @@ def verify_file_references(
 
 
 @mcp_server.tool()
+def check_fair_compliance(metadata_path: str, standard: str = "auto") -> str:
+    """
+    Score a dataset's metadata file against the FAIR principles (Findable,
+    Accessible, Interoperable, Reusable). Reads only the metadata file, never a
+    dataset, and runs locally (no endpoint or profile).
+
+    Returns pass/fail per check under each principle, "n/m" counts per principle
+    and in total, and the standard used ("Standard"). DataCite, Croissant and
+    RO-Crate add "Conformance" (required properties) and "Structure" (identifiers,
+    checksums, typed fields); Croissant adds "RAI Documentation", which is reported
+    but not scored because its values are free text.
+
+    Args:
+        metadata_path: Absolute path to the JSON or JSON-LD metadata file.
+        standard: "auto" (detect it, the default), "croissant" (MLCommons
+                  Croissant 1.0/1.1), "rocrate" (RO-Crate 1.2 ro-crate-metadata.json),
+                  "dcat-us-3.0" (one DCAT-US 3.0 dataset record),
+                  "dcat-us-1.1" (Project Open Data) or
+                  "datacite" (DataCite 4.x JSON, including REST API responses).
+    """
+    try:
+        return _dumps(calculate_fair_compliance(metadata_path, standard))
+    except (OSError, ValueError) as exc:
+        return _dumps({"error": str(exc)})
+
+
+@mcp_server.tool()
 def run_custom_outlier_check(
     file_path: str,
     rules_json: str | None = None,
@@ -317,8 +440,10 @@ def run_custom_outlier_check(
     allow_missing, and target_match. Set target_match to regex to apply a rule
     to every target whose complete name matches target.
     Criteria define expected valid values and support numeric ranges, regex
-    patterns, and nested and/or/not operators. Values that do not satisfy the
-    rule are flagged as outliers.
+    patterns, and nested and/or/not operators. A compare leaf uses operator
+    (<, <=, >, >=, ==, !=) and an exact other_target column name to compare
+    finite numeric values at the same row in tabular files. Values that do
+    not satisfy the rule are flagged as outliers.
 
     Args:
         file_path: Absolute path to the dataset.
@@ -408,6 +533,7 @@ def run_custom_remedy(
     file_path: str,
     output_dir: str | None = None,
     file_type: str | None = None,
+    diff: bool = False,
 ) -> str:
     """
     Run the remedy() method of a CustomDR class, apply it to the dataset,
@@ -421,13 +547,24 @@ def run_custom_remedy(
         output_dir: Directory to write the remedied CSV.
                     Defaults to <script_dir>/remedy_data/.
         file_type: Optional file-type override (csv, parquet, xlsx, hdf5, json, npz).
+        diff: If true, also re-run metric() on the remedied data and include
+              "before"/"after" results in the response.
     """
-    saved_path = run_custom_metric_remedy(
+    result = run_custom_metric_remedy(
         metric_name_or_path,
         file_path,
         output_dir=output_dir,
         file_type=file_type,
+        diff=diff,
     )
+    if diff:
+        saved_path = result.pop("_saved_to")
+        return _dumps({
+            **result,
+            "remedied_file": saved_path,
+            "message": f"Remedied dataset saved to {saved_path}",
+        })
+    saved_path = result
     return _dumps({
         "remedied_file": saved_path,
         "message": f"Remedied dataset saved to {saved_path}",
@@ -465,6 +602,22 @@ def create_custom_metric(name: str, directory: str) -> str:
 # ---------------------------------------------------------------------------
 
 
+def _agentic_deps_error() -> str | None:
+    """
+    Narrow dependency probe, kept separate from the actual pipeline call
+    (mirrors _require_agentic_deps in aidrin/headless/cli.py): an ImportError
+    raised *during* a real run (e.g. a user's own data_loader.py importing a
+    package that isn't installed) must surface as that real error, not get
+    misdiagnosed as "agentic dependencies not installed" -- which would hide
+    the real traceback and discard already-completed (paid-for) LLM work.
+    """
+    try:
+        import langchain_openai  # noqa: F401 - cheapest reliable signal that aidrin[agentic] is installed
+    except ImportError:
+        return _dumps({"error": "Agentic dependencies not installed. Run: pip install 'aidrin[agentic]'"})
+    return None
+
+
 @mcp_server.tool()
 def agentic_build_index(config_path: str) -> str:
     """
@@ -475,13 +628,10 @@ def agentic_build_index(config_path: str) -> str:
     Args:
         config_path: Absolute path to the agentic YAML config file.
     """
-    try:
-        from aidrin.agentic.vector_db_builder import VectorDBBuilder
-    except ImportError:
-        return _dumps({"error": "Agentic dependencies not installed. Run: pip install 'aidrin[agentic]'"})
-
-    result = VectorDBBuilder(Path(config_path).resolve()).build()
-    return _dumps(result)
+    deps_error = _agentic_deps_error()
+    if deps_error:
+        return deps_error
+    return _dumps(run_agentic_index(config_path))
 
 
 @mcp_server.tool()
@@ -506,67 +656,19 @@ def agentic_run(
         output_path: Optional path to also write the full JSON results to disk.
         skip_vector: If true, skip rebuilding the vector index and use the existing one.
     """
-    try:
-        import yaml
-        from aidrin.agentic.data_profiler import DataProfiler
-        from aidrin.agentic.vector_db_builder import VectorDBBuilder
-        from aidrin.agentic.run import _run_query, _json_safe
-        from aidrin.agentic.token_tracker import get_tracker
-    except ImportError:
-        return _dumps({"error": "Agentic dependencies not installed. Run: pip install 'aidrin[agentic]'"})
-
     resolved = Path(config_path).resolve()
     if not resolved.exists():
         return _dumps({"error": f"Config file not found: {resolved}"})
 
-    get_tracker().reset()
-    profiler = DataProfiler(config_path=resolved)
-    profile_result = profiler.profile()
+    deps_error = _agentic_deps_error()
+    if deps_error:
+        return deps_error
 
-    cfg = yaml.safe_load(resolved.read_text()) or {}
-
-    if not skip_vector and cfg.get("vector_store"):
-        builder = VectorDBBuilder(resolved)
-        if not builder.exists():
-            builder.build()
-
-    retrieval_cfg = cfg.get("retrieval", {}) or {}
-    questions_raw = retrieval_cfg.get("questions") or []
-    if not questions_raw:
-        single = retrieval_cfg.get("question", "")
-        questions_raw = single if isinstance(single, list) else ([single] if single else [])
-
-    def _parse_q(q):
-        return (q["text"], q.get("loader")) if isinstance(q, dict) else (q, None)
-
-    parsed_questions = [_parse_q(q) for q in questions_raw]
-    max_workers = int(retrieval_cfg.get("max_workers", 4))
-    query_results = []
-
-    if parsed_questions:
-        with ThreadPoolExecutor(max_workers=min(max_workers, len(parsed_questions))) as pool:
-            futures = {
-                pool.submit(_run_query, resolved, text, profile_result, loader): text
-                for text, loader in parsed_questions
-            }
-            for future in as_completed(futures):
-                try:
-                    query_results.append(future.result())
-                except Exception as exc:
-                    query_results.append({"question": futures[future], "error": str(exc)})
-
-    combined = _json_safe({
-        "profile": profile_result,
-        "queries": query_results,
-        "token_usage": get_tracker().to_dict(),
-    })
-
-    if output_path:
-        out = Path(output_path).resolve()
-        out.parent.mkdir(parents=True, exist_ok=True)
-        out.write_text(json.dumps(combined, indent=2, ensure_ascii=False), encoding="utf-8")
-        combined["_saved_to"] = str(out)
-
+    combined = run_agentic_pipeline(
+        str(resolved),
+        output_path=output_path,
+        skip_vector=skip_vector,
+    )
     return _dumps(combined)
 
 

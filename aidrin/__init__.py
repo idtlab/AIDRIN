@@ -70,7 +70,9 @@ def calculate_outliers(file_info):
     -------
     dict
         ``{"Outlier scores": {col: float, "Overall outlier score": float},
-        "Outliers Visualization": base64_str}``
+        "Outliers Visualization": base64_str}``. Entirely empty numerical
+        columns are excluded from the scores and listed under
+        ``"Columns without values"``.
     """
     _eager_celery()
     from aidrin.structured_data_metrics.outliers import outliers
@@ -147,6 +149,19 @@ def calculate_feature_coverage_ratio(threshold, file_info):
     return feature_coverage_ratio.apply(args=(threshold, file_info)).get()
 
 
+def calculate_grouped_time_series(file_info, group_columns, timestamp_column, expected_cadence,
+                                  time_kind="numeric", tolerance=0.0, max_findings=100,
+                                  expected_count=None, expected_duration=None):
+    """Audit each sequence in original order; see grouped_time_series documentation.
+
+    Numeric cadence uses input time units; datetime cadence uses seconds.
+    Returns JSON-compatible per-group counts and exact failing intervals.
+    """
+    from aidrin.structured_data_metrics.grouped_time_series import calculate_grouped_time_series as audit
+    return audit(file_info, group_columns, timestamp_column, expected_cadence, time_kind, tolerance,
+                 max_findings, expected_count, expected_duration)
+
+
 def calculate_temporal_completeness(timestamp_column, frequency, file_info):
     """Percentage of expected time intervals present in the data.
 
@@ -214,6 +229,8 @@ def calculate_custom_outliers(
         ``(file_path, file_name, file_type)``.
     rules : list of dict
         Custom criteria rules with required stable ``id`` values.
+        Tabular ``compare`` leaves use ``operator`` and ``other_target`` to
+        compare finite numbers at the same row position in two columns.
     max_outliers : int, optional
         Maximum detailed preview records to keep per rule.
     scan_limit : int, optional
@@ -579,6 +596,37 @@ def calculate_kurtosis(file_info):
     return kurtosis.apply(args=(file_info,)).get()
 
 
+def calculate_variable_unit_validation(file_info, unit_metadata=None):
+    """Audit every logical variable and return a canonical unit-metadata sidecar.
+
+    ``unit_metadata`` may be a sidecar previously returned by this function.
+    The source dataset is never modified.
+    """
+    from aidrin.structured_data_metrics.variable_unit_validation import (
+        calculate_variable_unit_validation as _calculate,
+    )
+    return _calculate(file_info, unit_metadata)
+
+
+def calculate_fair_compliance(metadata, standard="auto"):
+    """Score a metadata file against the FAIR principles.
+
+    ``metadata`` is the path to a JSON or JSON-LD metadata file, or the parsed
+    dict. ``standard`` is ``"auto"`` (detect it), ``"croissant"``,
+    ``"rocrate"``, ``"dcat-us-3.0"``, ``"dcat-us-1.1"`` or ``"datacite"``. Only the metadata is read; no dataset
+    is needed.
+    """
+    import json
+
+    from aidrin.structured_data_metrics.fair_metadata import (
+        calculate_fair_compliance as _calculate,
+    )
+    if not isinstance(metadata, dict):
+        with open(metadata, encoding="utf-8") as f:
+            metadata = json.load(f)
+    return _calculate(metadata, standard)
+
+
 __all__ = [
     "__version__",
     # Data Quality
@@ -589,6 +637,7 @@ __all__ = [
     "calculate_duplicity_by_features",
     "calculate_feature_coverage_ratio",
     "calculate_temporal_completeness",
+    "calculate_grouped_time_series",
     "calculate_null_count_trend",
     # Fairness / Bias
     "calculate_class_distribution",
@@ -607,4 +656,7 @@ __all__ = [
     "calculate_max_pairwise_correlation",
     "calculate_skewness",
     "calculate_kurtosis",
+    "calculate_variable_unit_validation",
+    # Understandability and Usability
+    "calculate_fair_compliance",
 ]

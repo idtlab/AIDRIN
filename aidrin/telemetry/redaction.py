@@ -52,6 +52,11 @@ NAMESPACE = {
 # silently appends to the same series rather than erroring).
 HEADLINE = {
     "completeness": {"aidrin.quality.completeness": ("Overall Completeness",)},
+    "grouped_time_series": {
+        "aidrin.quality.sequence_groups": ("summary", "group_count"),
+        "aidrin.quality.sequence_groups_with_findings": ("summary", "groups_with_findings"),
+        "aidrin.quality.sequence_unassigned_rows": ("summary", "unassigned_rows"),
+    },
     "duplicity": {
         "aidrin.quality.duplicity": (
             "Duplicity scores",
@@ -87,6 +92,20 @@ HEADLINE = {
     "constant_feature_count": {
         "aidrin.structure.constant_feature_count": ("Constant feature count",),
         "aidrin.structure.total_features": ("Total features",),
+    },
+    "variable_unit_validation": {
+        "aidrin.structure.unit_classification_coverage": (
+            "summary",
+            "classification_coverage",
+        ),
+        "aidrin.structure.applicable_unit_coverage": (
+            "summary",
+            "applicable_unit_coverage",
+        ),
+        "aidrin.structure.unit_metadata_validity": (
+            "summary",
+            "metadata_validity",
+        ),
     },
     "feature_coverage_ratio": {
         "aidrin.quality.feature_coverage_ratio": ("Feature Coverage Ratio (%)",),

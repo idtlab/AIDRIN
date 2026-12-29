@@ -20,6 +20,11 @@ def remote_metric_runner(metric_name, file_path, file_name, file_type, **params)
     imports ``aidrin`` locally and dispatches to the requested metric.
     The remote environment must have ``pip install aidrin`` completed.
     """
+    if metric_name == "workspace_directory":
+        from aidrin.file_handling.workspace_summary import summarize_workspace_directory
+
+        return summarize_workspace_directory(file_path, params["limit"])
+
     # Ensure matplotlib uses non-interactive backend on remote endpoint
     import matplotlib
     matplotlib.use("Agg")
@@ -27,6 +32,13 @@ def remote_metric_runner(metric_name, file_path, file_name, file_type, **params)
     import aidrin
 
     file_info = (file_path, file_name, file_type)
+
+    def _grouped_time_series():
+        return aidrin.calculate_grouped_time_series(
+            file_info, params.get("group_columns"), params.get("sequence_timestamp_column", params.get("timestamp_column")),
+            params.get("expected_cadence"), params.get("time_kind", "numeric"), params.get("tolerance", 0.0),
+            params.get("max_findings", 100), params.get("expected_count"), params.get("expected_duration"),
+        )
 
     def _data_quality():
         """Run selected data quality sub-metrics and bundle results."""
@@ -52,6 +64,11 @@ def remote_metric_runner(metric_name, file_path, file_name, file_type, **params)
             result["Feature Coverage Ratio"] = aidrin.calculate_feature_coverage_ratio(
                 params.get("threshold", 0.9), file_info
             )
+        if "grouped_time_series" in selected:
+            try:
+                result["Grouped Time Series"] = _grouped_time_series()
+            except ValueError as exc:
+                result["Grouped Time Series"] = {"Error": str(exc)}
         if "temporal_completeness" in selected:
             result["Temporal Completeness"] = aidrin.calculate_temporal_completeness(
                 params.get("timestamp_column", ""), params.get("frequency", "D"), file_info
@@ -92,14 +109,14 @@ def remote_metric_runner(metric_name, file_path, file_name, file_type, **params)
                 )
                 r["Description"] = (
                     "Custom criteria outliers are values that violate user-defined range "
-                    "or regex rules on selected columns or native HDF5 datasets."
+                    "or regex rules on selected columns or native HDF5 datasets, or same-row column comparisons."
                 )
             except Exception as e:
                 r = {
                     "Error": f"{type(e).__name__}: {e}",
                     "Description": (
                         "Custom criteria outliers are values that violate user-defined range "
-                        "or regex rules on selected columns or native HDF5 datasets."
+                        "or regex rules on selected columns or native HDF5 datasets, or same-row column comparisons."
                     ),
                 }
             result["Custom Criteria Outliers"] = r
@@ -124,12 +141,67 @@ def remote_metric_runner(metric_name, file_path, file_name, file_type, **params)
             result["Skewness"] = aidrin.calculate_skewness(file_info)
         if "kurtosis" in selected:
             result["Kurtosis"] = aidrin.calculate_kurtosis(file_info)
+        if "file_reference_validation" in selected:
+            try:
+                result["File Reference Validation"] = _file_reference_validation()
+            except Exception as e:
+                result["File Reference Validation"] = {
+                    "Error": f"{type(e).__name__}: {e}",
+                }
+        if "variable_unit_validation" in selected:
+            try:
+                result["Variable Unit Validation"] = (
+                    aidrin.calculate_variable_unit_validation(
+                        file_info,
+                        params.get("unit_metadata"),
+                    )
+                )
+            except Exception as e:
+                result["Variable Unit Validation"] = {
+                    "Error": f"{type(e).__name__}: {e}",
+                    "Description": (
+                        "Verifies that every logical variable has a recognized unit, "
+                        "is dimensionless, or is marked not applicable."
+                    ),
+                }
         return result
 
     def _custom_outlier_targets():
         """Discover selectable custom-outlier targets on the remote file."""
+        from aidrin.file_handling.file_reference_policy import discovery_configuration
         from aidrin.file_handling.value_iterators import iter_targets
-        return {"success": True, "targets": iter_targets(file_info)}
+        from aidrin.structured_data_metrics.variable_unit_validation import (
+            unit_suggestion_catalog,
+        )
+
+        return {
+            "success": True,
+            "targets": iter_targets(file_info),
+            "unit_metadata": aidrin.calculate_variable_unit_validation(file_info),
+            "file_reference": discovery_configuration(),
+            "unit_catalog": unit_suggestion_catalog(),
+        }
+
+    def _file_reference_validation():
+        """Validate manifest references using worker-controlled policy."""
+        from aidrin.file_handling.file_reference_policy import allowed_roots, resolve_base_dir, scan_limit
+        from aidrin.structured_data_metrics.file_reference_validation import calculate_file_reference_validation
+
+        roots = allowed_roots()
+        base_dir = resolve_base_dir(
+            roots,
+            params.get("root_id"),
+            params.get("base_subdirectory"),
+        )
+        return calculate_file_reference_validation(
+            file_info,
+            params.get("path_targets"),
+            base_dir=base_dir,
+            max_results=params.get("max_results", 100),
+            scan_limit=scan_limit(),
+            allowed_roots=roots,
+            target_match=params.get("target_match", "exact"),
+        )
 
     def _summary_statistics():
         """Compute summary statistics + histograms on the remote file."""
@@ -226,6 +298,8 @@ def remote_metric_runner(metric_name, file_path, file_name, file_type, **params)
             "categorical_features": list(categorical_columns),
             "numerical_features": list(numerical_columns),
             "all_features": all_features,
+            "datetime_features": [column for column in df.columns if pd.api.types.is_datetime64_any_dtype(df[column].dtype)],
+            "grouped_columns": [column for column in df.columns if isinstance(column, str)],
             "summary_statistics": summary,
             "categorical_summary": categorical_summary,
             "histograms": histograms,
@@ -273,8 +347,10 @@ def remote_metric_runner(metric_name, file_path, file_name, file_type, **params)
     dispatch = {
         "summary_statistics": _summary_statistics,
         "data_quality": _data_quality,
+        "grouped_time_series": _grouped_time_series,
         "data_structure": _data_structure,
         "custom_outlier_targets": _custom_outlier_targets,
+        "file_reference_validation": _file_reference_validation,
         "completeness": lambda: aidrin.calculate_completeness(file_info),
         "outliers": lambda: aidrin.calculate_outliers(file_info),
         "duplicates": lambda: aidrin.calculate_duplicates(file_info),
@@ -389,10 +465,16 @@ def remote_env_probe():
     except Exception as exc:
         headless_import = f"{type(exc).__name__}: {exc}"
 
+    capabilities = ["file_reference_validation_v1", "workspace_directory_v1"]
+    if hasattr(aidrin, "calculate_variable_unit_validation"):
+        capabilities.append("variable_unit_metadata_v1")
+
     return {
         "aidrin_version": aidrin.__version__,
         "python_version": ".".join(map(str, sys.version_info[:3])),
         "headless_import": headless_import,
+        "capability_schema_version": 1,
+        "capabilities": capabilities,
     }
 
 

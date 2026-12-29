@@ -5,6 +5,8 @@ registered when ``globus-compute-sdk`` is installed.
 """
 
 import logging
+import os
+import time
 
 from flask import (
     Blueprint,
@@ -29,6 +31,146 @@ logger = logging.getLogger(__name__)
 
 globus_bp = Blueprint("globus", __name__, url_prefix="/globus")
 
+NEGOTIATION_TTL_SECONDS = 300
+DEFAULT_ENDPOINT_PROBE_TIMEOUT = 30.0
+FILE_REFERENCE_CAPABILITY = "file_reference_validation_v1"
+FILE_REFERENCE_UPGRADE_MESSAGE = (
+    "File-reference validation is unavailable on this endpoint. Upgrade AIDRIN "
+    "in every Globus Compute worker environment and restart the endpoint."
+)
+
+
+def _negotiation_fingerprint(record):
+    return "|".join([
+        str(record.get("remote_aidrin_version", "unknown")),
+        str(record.get("capability_schema_version", "")),
+        ",".join(record.get("capabilities", [])),
+        str(record.get("checked_at", "")),
+    ])
+
+
+def _store_negotiation(endpoint_id, report, checked_at=None):
+    remote = report.get("remote", {})
+    record = {
+        "endpoint_id": endpoint_id,
+        "remote_aidrin_version": remote.get("aidrin", "unknown"),
+        "capability_schema_version": remote.get("capability_schema_version"),
+        "capabilities": sorted(remote.get("capabilities", [])),
+        "checked_at": time.time() if checked_at is None else checked_at,
+    }
+    record["fingerprint"] = _negotiation_fingerprint(record)
+    session["globus_endpoint_negotiation"] = record
+    session["globus_capabilities"] = record["capabilities"]
+    return record
+
+
+def _clear_negotiation():
+    session.pop("globus_endpoint_negotiation", None)
+    session.pop("globus_capabilities", None)
+
+
+def _endpoint_probe_timeout():
+    """Return the administrator-configured endpoint probe timeout."""
+    value = current_app.config.get(
+        "GLOBUS_ENDPOINT_PROBE_TIMEOUT",
+        os.environ.get(
+            "AIDRIN_GLOBUS_ENDPOINT_PROBE_TIMEOUT",
+            DEFAULT_ENDPOINT_PROBE_TIMEOUT,
+        ),
+    )
+    try:
+        timeout = float(value)
+        if timeout <= 0:
+            raise ValueError
+    except (TypeError, ValueError):
+        logger.warning(
+            "Invalid GLOBUS_ENDPOINT_PROBE_TIMEOUT %r; using %.0fs",
+            value,
+            DEFAULT_ENDPOINT_PROBE_TIMEOUT,
+        )
+        return DEFAULT_ENDPOINT_PROBE_TIMEOUT
+    return timeout
+
+
+def _fresh_negotiation(client, endpoint_id, force=False):
+    record = session.get("globus_endpoint_negotiation", {})
+    fresh = (
+        not force
+        and record.get("endpoint_id") == endpoint_id
+        and time.time() - record.get("checked_at", 0) < NEGOTIATION_TTL_SECONDS
+    )
+    if fresh:
+        return record, None
+
+    report = check_endpoint_compatibility(
+        client,
+        endpoint_id,
+        _endpoint_probe_timeout(),
+    )
+    if not report["compatible"]:
+        _clear_negotiation()
+        return None, report
+    return _store_negotiation(endpoint_id, report), report
+
+
+def _requires_file_reference_capability(metric_name, params):
+    return metric_name == "file_reference_validation" or (
+        metric_name == "data_structure"
+        and "file_reference_validation" in params.get("selected", [])
+    )
+
+
+def _submission_negotiation(client, endpoint_id, refresh_capabilities):
+    """Return negotiation state without re-probing ordinary metric submissions."""
+    record = session.get("globus_endpoint_negotiation", {})
+    if not refresh_capabilities and record.get("endpoint_id") == endpoint_id:
+        return record, None
+    return _fresh_negotiation(client, endpoint_id)
+
+
+def _valid_file_reference_discovery(value):
+    if not isinstance(value, dict) or not isinstance(value.get("enabled"), bool):
+        return False
+    if not isinstance(value.get("roots"), list):
+        return False
+    if not isinstance(value.get("scan_limit"), int) or value["scan_limit"] <= 0:
+        return False
+    return all(
+        isinstance(root, dict)
+        and isinstance(root.get("id"), str)
+        and isinstance(root.get("label"), str)
+        for root in value["roots"]
+    )
+
+
+def _remove_file_reference_capability(context):
+    record = session.get("globus_endpoint_negotiation", {})
+    if (
+        record.get("endpoint_id") != context.get("endpoint_id")
+        or record.get("fingerprint") != context.get("negotiation_fingerprint")
+    ):
+        return False
+    capabilities = list(record.get("capabilities", []))
+    if FILE_REFERENCE_CAPABILITY not in capabilities:
+        return False
+    capabilities.remove(FILE_REFERENCE_CAPABILITY)
+    record["capabilities"] = capabilities
+    record["fingerprint"] = _negotiation_fingerprint(record)
+    session["globus_endpoint_negotiation"] = record
+    session["globus_capabilities"] = capabilities
+    return True
+
+
+def _remove_task_tracking(task_id):
+    active = session.get("globus_active_tasks", [])
+    if task_id in active:
+        active.remove(task_id)
+        session["globus_active_tasks"] = active
+    contexts = session.get("globus_task_contexts", {})
+    if task_id in contexts:
+        contexts.pop(task_id)
+        session["globus_task_contexts"] = contexts
+
 
 def _cancel_active_globus_tasks():
     """Cancel any active Globus Compute tasks tracked in the session."""
@@ -46,6 +188,9 @@ def _cancel_active_globus_tasks():
                 logger.warning("Failed to cancel Globus task %s: %s", task_id, e)
     except Exception as e:
         logger.warning("Could not create Globus client for task cancellation: %s", e)
+    finally:
+        session.pop("globus_active_tasks", None)
+        session.pop("globus_task_contexts", None)
 
 
 # ---------------------------------------------------------------------------
@@ -140,7 +285,14 @@ def disconnect():
     session.pop("globus_file_path", None)
     session.pop("globus_file_name", None)
     session.pop("globus_file_type", None)
+    session.pop("globus_capabilities", None)
     session.pop("globus_active_tasks", None)
+    session.pop("globus_task_contexts", None)
+    # This feature owns session["intent"]; the file identity ends here.
+    session.pop("intent", None)
+    _clear_negotiation()
+    from web.routes.workspace_files import clear_workspace_uploads
+    clear_workspace_uploads(source="globus")
     return jsonify({"success": True})
 
 
@@ -170,7 +322,7 @@ def check_endpoint():
     try:
         tokens = session.get("globus_tokens", {})
         client = get_compute_client(tokens)
-        report = check_endpoint_compatibility(client, endpoint_id)
+        _, report = _fresh_negotiation(client, endpoint_id, force=True)
         return jsonify(report), (200 if report["compatible"] else 409)
     except Exception as e:
         logger.error("Globus check-endpoint error: %s", e, exc_info=True)
@@ -180,6 +332,67 @@ def check_endpoint():
 # ---------------------------------------------------------------------------
 # Task submission + polling
 # ---------------------------------------------------------------------------
+
+
+@globus_bp.post("/import-directory")
+def import_directory():
+    """Start discovery on the authenticated Compute endpoint."""
+    if not session.get("globus_authenticated"):
+        return jsonify({"error": "Not authenticated with Globus"}), 401
+    data = request.get_json(silent=True)
+    endpoint_id = data.get("endpoint_id") if isinstance(data, dict) else None
+    directory = data.get("directory") if isinstance(data, dict) else None
+    if not all(isinstance(value, str) and value.strip() for value in (endpoint_id, directory)):
+        return jsonify({"error": "Enter an endpoint and a directory path."}), 400
+
+    from web.routes.workspace_files import init_workspace, workspace_file_limit
+
+    try:
+        client = get_compute_client(session.get("globus_tokens", {}))
+        negotiation, report = _fresh_negotiation(client, endpoint_id)
+        if negotiation and report is None and "workspace_directory_v1" not in negotiation["capabilities"]:
+            negotiation, _ = _fresh_negotiation(client, endpoint_id, force=True)
+        if not negotiation or "workspace_directory_v1" not in negotiation["capabilities"]:
+            return jsonify({"error": "Update AIDRIN on the Compute endpoint to import a directory."}), 409
+        init_workspace()
+        limit = workspace_file_limit()
+        task_id = submit_metric(client, endpoint_id, "workspace_directory", directory, "", "", limit=limit)
+        session["globus_active_tasks"] = [*session.get("globus_active_tasks", []), task_id]
+        contexts = session.get("globus_task_contexts", {})
+        contexts[task_id] = {"endpoint_id": endpoint_id, "operation": "workspace_directory", "limit": limit}
+        session["globus_task_contexts"] = contexts
+        return jsonify({"task_id": task_id, "status": "processing"})
+    except Exception:
+        logger.exception("Unable to submit workspace directory discovery")
+        return jsonify({"error": "Unable to start directory discovery on the Compute endpoint."}), 500
+
+
+def _finish_directory_import(context, result):
+    from aidrin.file_handling.file_parser import GLOBUS_FILE_TYPES
+    from web.routes.workspace_files import activate_workspace_file, add_globus_files
+
+    payload = result.get("result")
+    if not isinstance(payload, dict):
+        raise ValueError("The endpoint returned an invalid file list.")
+    if payload.get("Error"):
+        raise ValueError(str(payload["Error"]))
+    rows = payload.get("files")
+    if not isinstance(rows, list) or not 0 < len(rows) <= context["limit"]:
+        raise ValueError("The endpoint returned an invalid file list.")
+    allowed_types = {file_type for file_type, _ in GLOBUS_FILE_TYPES}
+    files = []
+    for row in rows:
+        if (not isinstance(row, dict) or not all(isinstance(row.get(key), str) and row[key] for key in ("path", "name", "file_type"))
+                or row["file_type"] not in allowed_types or not isinstance(row.get("summary"), dict)):
+            raise ValueError("The endpoint returned an invalid file entry.")
+        summary = {key: row["summary"][key] for key in ("records", "features", "numerical", "categorical", "size")
+                   if type(row["summary"].get(key)) is int and row["summary"][key] >= 0}
+        if isinstance(row["summary"].get("error"), str):
+            summary["error"] = row["summary"]["error"]
+        files.append({"path": row["path"], "name": row["name"], "file_type": row["file_type"], "summary": summary})
+    entry = add_globus_files(context["endpoint_id"], files)
+    activate_workspace_file(entry)
+    return {"status": "completed", "file_count": len(files)}
 
 
 @globus_bp.route("/submit", methods=["POST"])
@@ -205,34 +418,75 @@ def submit():
 
     endpoint_id = data.get("endpoint_id")
     file_path = data.get("file_path")
-    file_name = data.get("file_name", file_path.split("/")[-1] if file_path else "")
     file_type = data.get("file_type")
     metric_name = data.get("metric_name")
     params = data.get("params", {})
 
     if not all([endpoint_id, file_path, file_type, metric_name]):
         return jsonify({"error": "Missing required fields: endpoint_id, file_path, file_type, metric_name"}), 400
+    if not isinstance(file_path, str) or not isinstance(file_type, str):
+        return jsonify({"error": "file_path and file_type must be strings"}), 400
+    file_name = data.get("file_name", file_path.split("/")[-1])
+    from aidrin.file_handling.file_parser import GLOBUS_FILE_TYPES
 
+    # The worker dispatches on file_type through READER_MAP, which also holds
+    # readers that are CLI/library only (e.g. .pdc, which contacts a PDC server).
+    if file_type not in {allowed for allowed, _ in GLOBUS_FILE_TYPES}:
+        return jsonify({"error": f"Unsupported file type: {file_type}"}), 400
+    if not isinstance(params, dict):
+        return jsonify({"error": "params must be a JSON object"}), 400
+    if metric_name == "workspace_directory":
+        return jsonify({"error": "Use the workspace directory import route."}), 400
+
+    task_id = None
     try:
-        # Check cache for summary_statistics (avoid redundant remote calls on page reload)
+        # Check cache for summary_statistics first (avoid redundant remote
+        # calls, including the endpoint negotiation probe, on page reload)
         if metric_name == "summary_statistics":
             cache_key = f"globus_summary:{endpoint_id}:{file_path}"
             cached = current_app.TEMP_RESULTS_CACHE.get(cache_key)
             if cached and cached.get("data"):
                 logger.info("Globus summary cache hit: %s", cache_key)
+                from web.routes.workspace_files import add_globus_files, activate_workspace_file
+
+                entry = add_globus_files(endpoint_id, [{"path": file_path, "name": file_name, "file_type": file_type}])
+                if session.get("active_workspace_file_id") != entry["id"]:
+                    activate_workspace_file(entry)
                 return jsonify({
                     "status": "completed",
                     "result": cached["data"],
                     "cached": True,
                 })
+
         tokens = session.get("globus_tokens", {})
         client = get_compute_client(tokens)
+        requires_file_reference = _requires_file_reference_capability(metric_name, params)
+        refresh_capabilities = requires_file_reference or metric_name == "custom_outlier_targets"
+        negotiation, report = _submission_negotiation(client, endpoint_id, refresh_capabilities)
+        if negotiation is None:
+            return jsonify({
+                "error": "The Globus Compute endpoint is incompatible with this AIDRIN server.",
+                "compatibility": report,
+            }), 409
+
+        if requires_file_reference and FILE_REFERENCE_CAPABILITY not in negotiation["capabilities"]:
+            return jsonify({"error": FILE_REFERENCE_UPGRADE_MESSAGE}), 409
+        if requires_file_reference and any(key in params for key in ("allowed_roots", "scan_limit")):
+            return jsonify({"error": "Filesystem roots and scan limits are controlled by the Compute worker."}), 400
 
         # Store endpoint info in session for subsequent metric submissions
-        session["globus_endpoint_id"] = endpoint_id
-        session["globus_file_path"] = file_path
-        session["globus_file_name"] = file_name
-        session["globus_file_type"] = file_type
+        # /globus/submit runs once per metric, so only a genuinely different remote
+        # file invalidates the recommendations. Popping unconditionally would discard
+        # the user's intent every time they ran a check.
+        if (session.get("globus_file_name") != file_name
+                or session.get("globus_file_path") != file_path):
+            session.pop("intent", None)
+
+        from web.routes.workspace_files import add_globus_files, activate_workspace_file
+
+        entry = add_globus_files(endpoint_id, [{"path": file_path, "name": file_name, "file_type": file_type}])
+        if session.get("active_workspace_file_id") != entry["id"]:
+            activate_workspace_file(entry)
 
         task_id = submit_metric(
             client, endpoint_id, metric_name,
@@ -245,15 +499,40 @@ def submit():
         active.append(task_id)
         session["globus_active_tasks"] = active
 
-        return jsonify({
+        operation = "target_discovery" if metric_name == "custom_outlier_targets" else "metric_execution"
+        expected_capability = (
+            FILE_REFERENCE_CAPABILITY
+            if operation == "target_discovery" and FILE_REFERENCE_CAPABILITY in negotiation["capabilities"]
+            else None
+        )
+        contexts = session.get("globus_task_contexts", {})
+        contexts[task_id] = {
+            "endpoint_id": endpoint_id,
+            "metric_name": metric_name,
+            "operation": operation,
+            "expected_capability": expected_capability,
+            "negotiation_fingerprint": negotiation["fingerprint"],
+        }
+        session["globus_task_contexts"] = contexts
+
+        response = {
             "task_id": task_id,
             "is_async": True,
             "status": "processing",
             "message": f"Task submitted to Globus Compute endpoint {endpoint_id}",
             "backend": "globus",
-        })
+        }
+        if operation == "target_discovery":
+            response["negotiation_expires_at"] = negotiation["checked_at"] + NEGOTIATION_TTL_SECONDS
+        return jsonify(response)
 
     except Exception as e:
+        if task_id is not None:
+            try:
+                client.stop(task_id)
+            except Exception as cancel_error:
+                logger.warning("Failed to cancel rolled-back Globus task %s: %s", task_id, cancel_error)
+            _remove_task_tracking(task_id)
         logger.error("Globus submit error: %s", e, exc_info=True)
         return jsonify({"error": "Failed to submit task"}), 500
 
@@ -293,13 +572,40 @@ def check_task_status(task_id):
         tokens = session.get("globus_tokens", {})
         client = get_compute_client(tokens)
         result = check_task(client, task_id)
+        context = session.get("globus_task_contexts", {}).get(task_id, {})
+
+        if (
+            result.get("status") == "completed"
+            and context.get("operation") == "target_discovery"
+            and context.get("expected_capability") == FILE_REFERENCE_CAPABILITY
+            and isinstance(result.get("result"), dict)
+            and result["result"].get("success") is True
+            and not _valid_file_reference_discovery(result["result"].get("file_reference"))
+        ):
+            invalidated = _remove_file_reference_capability(context)
+            result["result"]["file_reference"] = {
+                "enabled": False,
+                "roots": [],
+                "scan_limit": 10000,
+                "message": FILE_REFERENCE_UPGRADE_MESSAGE,
+            }
+            result["capability_invalidated"] = invalidated
+
+        payload = result.get("result")
+        if (isinstance(payload, dict) and payload.get("format") == "aidrin.workspace-directory"
+                and context.get("operation") != "workspace_directory"):
+            if context:
+                _remove_task_tracking(task_id)
+            return jsonify({"status": "failed", "error": "Directory import is unavailable."}), 404
+        if result.get("status") == "completed" and context.get("operation") == "workspace_directory":
+            try:
+                result = _finish_directory_import(context, result)
+            except (OSError, ValueError) as exc:
+                result = {"status": "failed", "error": str(exc)}
 
         # Remove from active tasks if done
         if result.get("status") in ("completed", "failed"):
-            active = session.get("globus_active_tasks", [])
-            if task_id in active:
-                active.remove(task_id)
-                session["globus_active_tasks"] = active
+            _remove_task_tracking(task_id)
 
         return jsonify(result)
 

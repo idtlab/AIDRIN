@@ -5,10 +5,11 @@ import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
-from web.readiness.pdf import (
+from aidrin.report.pdf.pdf import (
     FootnoteRegistry,
     _cap_na_rows,
     _fair_value_rows,
+    _kpi_tiles,
     _make_readiness_pdf_url_fetcher,
     _na_row,
     _prepare_fair_compliance,
@@ -16,6 +17,7 @@ from web.readiness.pdf import (
     _prepare_governance,
     _prepare_overview,
     build_pdf_context,
+    fmt_num,
     fmt_pct,
     pdf_filename,
     readiness_pdf_logo_uri,
@@ -27,6 +29,29 @@ class TestReadinessPdfFormatters(unittest.TestCase):
     def test_fmt_pct(self):
         self.assertEqual(fmt_pct(0.912), "91.20%")
         self.assertEqual(fmt_pct(None), "N/A")
+
+    def test_formatters_treat_non_finite_values_as_not_available(self):
+        for value in (float("nan"), float("inf"), float("-inf")):
+            self.assertEqual(fmt_pct(value), "N/A")
+            self.assertEqual(fmt_num(value), "N/A")
+
+    def test_kpi_tiles_survive_non_finite_values(self):
+        """A NaN KPI (e.g. outlier score over an all-NaN column) must not crash.
+
+        round(float("nan")) raises "cannot convert float NaN to integer".
+        """
+        tiles = _kpi_tiles(
+            {
+                "kpis": [
+                    {"id": "outlier_cleanliness", "label": "Outliers", "value": float("nan")},
+                    {"id": "completeness", "label": "Completeness", "value": float("inf")},
+                    {"id": "uniqueness", "label": "Uniqueness", "value": 0.5},
+                ]
+            }
+        )
+        self.assertEqual([t["display"] for t in tiles], ["N/A", "N/A", "50.00%"])
+        self.assertEqual([t["width_pct"] for t in tiles], [0, 0, 50])
+        self.assertEqual([t["status"] for t in tiles], ["unknown", "unknown", "poor"])
 
 
 class TestReadinessPdfContext(unittest.TestCase):
@@ -46,7 +71,9 @@ class TestReadinessPdfContext(unittest.TestCase):
         )
         self.assertEqual(overview["other_count"], 3)
         self.assertEqual(overview["profiles"][0]["type_abbr"], "N")
-        self.assertEqual(overview["profiles"][0]["status_label"], "Good")
+        self.assertNotIn("poor_count", overview)
+        self.assertNotIn("warn_count", overview)
+        self.assertNotIn("status_label", overview["profiles"][0])
 
     def test_build_pdf_context_includes_overview(self):
         sections = {
@@ -266,27 +293,28 @@ class TestReadinessPdfContext(unittest.TestCase):
 
 class TestReadinessPdfLogo(unittest.TestCase):
     def test_readiness_pdf_logo_uri_resolves_aidrin_image(self):
-        import web.readiness.pdf as pdf_module
-
-        app = MagicMock()
-        app.root_path = str(Path(pdf_module.__file__).resolve().parent.parent)
-        uri = readiness_pdf_logo_uri(app)
+        uri = readiness_pdf_logo_uri()
         self.assertTrue(uri.startswith("file:"))
         self.assertTrue(uri.endswith("logoNoBackground.png"))
 
 
 class TestReadinessPdfRender(unittest.TestCase):
-    @patch("web.readiness.pdf._weasyprint")
-    @patch("web.readiness.pdf.render_template", return_value="<html></html>")
-    @patch("web.readiness.pdf.readiness_pdf_logo_uri", return_value="file:///tmp/logo.png")
-    def test_render_readiness_report_pdf(self, _mock_logo, _mock_template, mock_weasyprint):
+    # Pin to the legacy (pre-70) url_fetcher shape so this test's assertions
+    # are deterministic regardless of which WeasyPrint major is actually
+    # installed in the environment running the suite; the modern shape is
+    # covered separately in TestReadinessPdfUrlFetcherModernApi.
+    @patch("aidrin.report.pdf.pdf._weasyprint_url_fetcher_base", return_value=None)
+    @patch("aidrin.report.pdf.pdf._weasyprint")
+    @patch("aidrin.report.pdf.pdf.render_template", return_value="<html></html>")
+    @patch("aidrin.report.pdf.pdf.readiness_pdf_logo_uri", return_value="file:///tmp/logo.png")
+    def test_render_readiness_report_pdf(
+        self, _mock_logo, _mock_template, mock_weasyprint, _mock_url_fetcher_base
+    ):
         mock_instance = MagicMock()
         mock_instance.write_pdf.return_value = b"%PDF-1.4"
         mock_html = MagicMock(return_value=mock_instance)
         mock_weasyprint.return_value = (mock_html, MagicMock())
-        app = MagicMock()
-        app.root_path = str(Path(tempfile.gettempdir()) / "web")
-        result = render_readiness_report_pdf(app, {"file_name": "data.csv"})
+        result = render_readiness_report_pdf({"file_name": "data.csv"})
         self.assertEqual(result, b"%PDF-1.4")
         mock_instance.write_pdf.assert_called_once()
         _mock_template.assert_called_once()
@@ -367,12 +395,23 @@ class TestReadinessPdfEscaping(unittest.TestCase):
                 self.assertIn("&lt;img", text, msg=block["title"])
 
 
-class TestReadinessPdfUrlFetcher(unittest.TestCase):
+class TestReadinessPdfUrlFetcherLegacyApi(unittest.TestCase):
+    """WeasyPrint <70: url_fetcher is a plain callable delegating to
+    weasyprint.default_url_fetcher.
+
+    Each test pins the detection hook to force this branch, so the outcome
+    does not depend on which WeasyPrint major happens to be installed in the
+    environment running the suite (see TestReadinessPdfUrlFetcherModernApi
+    for the WeasyPrint 70+ branch).
+    """
+
     def test_blocks_remote_http_urls(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             (root / "static").mkdir()
-            fetcher = _make_readiness_pdf_url_fetcher([root / "static"])
+            with patch("aidrin.report.pdf.pdf._weasyprint_url_fetcher_base", return_value=None):
+                fetcher = _make_readiness_pdf_url_fetcher([root / "static"])
+            self.assertTrue(callable(fetcher))
             with self.assertRaises(ValueError):
                 fetcher("http://attacker.example/x.png")
 
@@ -383,9 +422,11 @@ class TestReadinessPdfUrlFetcher(unittest.TestCase):
             allowed.mkdir()
             outside = root / "secret.txt"
             outside.write_text("nope", encoding="utf-8")
-            fetcher = _make_readiness_pdf_url_fetcher([allowed])
-            with self.assertRaises(ValueError):
+            with patch("aidrin.report.pdf.pdf._weasyprint_url_fetcher_base", return_value=None):
+                fetcher = _make_readiness_pdf_url_fetcher([allowed])
+            with self.assertRaises(ValueError) as ctx:
                 fetcher(outside.as_uri())
+            self.assertIn("Blocked file URL outside allowed roots", str(ctx.exception))
 
     def test_allows_file_under_allowed_root(self):
         import sys
@@ -401,11 +442,90 @@ class TestReadinessPdfUrlFetcher(unittest.TestCase):
             allowed.mkdir()
             asset = allowed / "logo.png"
             asset.write_bytes(b"png")
-            with patch.dict(sys.modules, {"weasyprint": fake_weasy}):
+            with (
+                patch("aidrin.report.pdf.pdf._weasyprint_url_fetcher_base", return_value=None),
+                patch.dict(sys.modules, {"weasyprint": fake_weasy}),
+            ):
                 fetcher = _make_readiness_pdf_url_fetcher([allowed])
                 result = fetcher(asset.as_uri())
             self.assertEqual(result["mime_type"], "image/png")
             fake_weasy.default_url_fetcher.assert_called_once()
+
+
+class TestReadinessPdfUrlFetcherModernApi(unittest.TestCase):
+    """WeasyPrint 70+: url_fetcher must be a weasyprint.urls.URLFetcher
+    instance whose fetch() method WeasyPrint calls directly.
+
+    A minimal stand-in base class plays the role of weasyprint.urls.URLFetcher
+    so these tests don't require WeasyPrint 70 (or its native libraries) to be
+    installed; the detection hook is monkeypatched to force this branch.
+    """
+
+    class _FakeURLFetcherBase:
+        def __init__(self, *args, **kwargs):
+            self.init_args = args
+            self.init_kwargs = kwargs
+
+        def fetch(self, url):
+            return {"delegated": url}
+
+    def _make_fetcher(self, allowed_roots):
+        with patch(
+            "aidrin.report.pdf.pdf._weasyprint_url_fetcher_base",
+            return_value=self._FakeURLFetcherBase,
+        ):
+            return _make_readiness_pdf_url_fetcher(allowed_roots)
+
+    def test_returns_url_fetcher_subclass_instance_with_fetch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "static").mkdir()
+            fetcher = self._make_fetcher([root / "static"])
+        self.assertIsInstance(fetcher, self._FakeURLFetcherBase)
+        self.assertTrue(hasattr(fetcher, "fetch"))
+
+    def test_blocks_remote_http_urls(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "static").mkdir()
+            fetcher = self._make_fetcher([root / "static"])
+            with self.assertRaises(ValueError):
+                fetcher.fetch("http://attacker.example/x.png")
+
+    def test_blocks_file_urls_outside_allowed_roots(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            allowed = root / "static"
+            allowed.mkdir()
+            outside = root / "secret.txt"
+            outside.write_text("nope", encoding="utf-8")
+            fetcher = self._make_fetcher([allowed])
+            with self.assertRaises(ValueError) as ctx:
+                fetcher.fetch(outside.as_uri())
+            self.assertIn("Blocked file URL outside allowed roots", str(ctx.exception))
+
+    def test_blocks_non_local_file_netloc(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            allowed = root / "static"
+            allowed.mkdir()
+            fetcher = self._make_fetcher([allowed])
+            with self.assertRaises(ValueError) as ctx:
+                fetcher.fetch("file://attacker-host/static/x.png")
+            self.assertIn("Blocked non-local file URL", str(ctx.exception))
+
+    def test_allows_file_under_allowed_root_and_delegates_to_super_fetch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            allowed = root / "static"
+            allowed.mkdir()
+            asset = allowed / "logo.png"
+            asset.write_bytes(b"png")
+            fetcher = self._make_fetcher([allowed])
+            result = fetcher.fetch(asset.as_uri())
+        # The fake base's fetch() ran, proving the subclass delegated via
+        # super().fetch() after the policy check passed.
+        self.assertEqual(result, {"delegated": asset.as_uri()})
 
 
 if __name__ == "__main__":

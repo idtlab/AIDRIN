@@ -55,6 +55,27 @@ def test_upload_creates_file_on_disk(client, sample_csv, app):
     assert os.path.exists(file_path)
 
 
+def test_upload_rejects_type_not_in_dropdown(client, app, tmp_path):
+    """A crafted file type outside SUPPORTED_FILE_TYPES must not reach its reader."""
+    descriptor = tmp_path / "data.pdc"
+    descriptor.write_text('{"objects": ["age"], "pdc_tmpdir": "/tmp/elsewhere"}')
+    upload_dir = app.config["UPLOAD_FOLDER"]
+    before = set(os.listdir(upload_dir))
+    for file_type in (".pdc", ".zarr", "", ".exe"):
+        with open(descriptor, "rb") as f:
+            response = client.post(
+                "/inspector",
+                data={"file": (f, "data.pdc"), "fileTypeSelector": file_type},
+                content_type="multipart/form-data",
+                follow_redirects=False,
+            )
+        assert response.status_code == 302
+        with client.session_transaction() as sess:
+            assert "uploaded_file_path" not in sess
+            assert "Unsupported file type" in sess.get("upload_error", "")
+    assert set(os.listdir(upload_dir)) == before
+
+
 # -------------------------------------------------
 # Clear flow
 # -------------------------------------------------
@@ -91,7 +112,8 @@ def test_clear_shows_upload_panel(uploaded_client):
 
 
 def test_upload_tracks_owned_files(client, sample_csv):
-    """Upload should record the saved path in session['owned_files']."""
+    """The active upload belongs to the session's workspace."""
+    import json
     with open(sample_csv, "rb") as f:
         client.post(
             "/inspector",
@@ -100,8 +122,11 @@ def test_upload_tracks_owned_files(client, sample_csv):
             follow_redirects=True,
         )
     with client.session_transaction() as sess:
-        owned = sess.get("owned_files", [])
-        assert sess.get("uploaded_file_path") in owned
+        with open(sess["collection_manifest"], encoding="utf-8") as handle:
+            owned = json.load(handle)
+        assert len(owned) == 1
+        assert owned[0]["id"] == sess["active_workspace_file_id"]
+        assert owned[0]["path"] == sess["uploaded_file_path"]
 
 
 def test_clear_only_removes_session_owned_files(uploaded_client, app):

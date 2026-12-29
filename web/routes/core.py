@@ -1,11 +1,13 @@
 import logging
 import os
+import tempfile
 import time
 import uuid
 
 import pandas as pd
 from flask import (
     Blueprint,
+    abort,
     current_app,
     jsonify,
     redirect,
@@ -16,25 +18,88 @@ from flask import (
     session,
     url_for,
 )
-from werkzeug.utils import secure_filename
-from aidrin.file_handling.file_parser import SUPPORTED_FILE_TYPES, READER_MAP
+from aidrin.file_handling.file_parser import (
+    GLOBUS_FILE_TYPES,
+    READER_MAP,
+    SUPPORTED_FILE_TYPES,
+)
 from aidrin.file_handling.hashable_utils import hashable_series, safe_nunique
 from aidrin.file_handling.readers.hdf5_reader import hdf5Reader
+from aidrin.file_handling.readers.root_reader import rootReader
+from aidrin.file_handling.readers.structured import dropped_columns
+from aidrin.structured_data_metrics.grouped_time_series import suggest_time_column
+from web.routes.grouped_interval import remember_interval_sample
 from web.routes.utils import (
+    build_file_info,
+    categorical_bars,
+    dataset_cache_identity,
     clear_all_user_cache,
     confine_to_upload_folder,
+    continuous_bars,
+    describe_loader_error,
     ensure_json_serializable,
     generate_metric_cache_key,
     get_current_user_id,
+    infer_column_roles,
     is_metric_cache_valid,
     load_dataframe,
     summary_histograms,
+)
+
+from aidrin.file_handling.workspace_summary import summarize_workspace_file
+from web.routes.workspace_files import (
+    activate_workspace_file,
+    add_custom_workspace_upload,
+    add_workspace_uploads,
+    advance_workspace_input_revision,
+    available_workspace_file,
+    clear_workspace_uploads,
+    init_workspace,
+    remove_workspace_file,
+    reset_workspace_selection,
+    save_workspace_upload,
+    workspace_files,
 )
 
 
 core_bp = Blueprint("core", __name__)
 
 file_upload_time_log = logging.getLogger("file_upload")
+
+
+@core_bp.before_app_request
+def check_inspector_file():
+    """Reject requests from a tab displaying an outdated workspace selection."""
+    file_id = request.headers.get("X-AIDRIN-Workspace-File")
+    if file_id is None:
+        return None
+    revision = request.headers.get("X-AIDRIN-Workspace-Revision")
+    if file_id == session.get("active_workspace_file_id") and (
+        revision is None or revision == session.get("workspace_input_revision")
+    ):
+        try:
+            entry = next((item for item in workspace_files() if item["id"] == file_id), None)
+        except (OSError, ValueError):
+            # An inventory the confinement guard rejects means this tab's selection
+            # is stale, not that the server broke. This hook runs before every
+            # request, so letting the error escape would 500 the whole Inspector.
+            file_upload_time_log.warning("Workspace inventory could not be loaded", exc_info=True)
+            entry = None
+        if entry and available_workspace_file(entry):
+            return None
+    message = "The active file changed or expired. Reload the Inspector and try again."
+    return jsonify({"message": message}), 409, {"X-AIDRIN-Workspace-Stale": "1"}
+
+
+@core_bp.after_app_request
+def publish_workspace_revision(response):
+    if request.headers.get("X-AIDRIN-Workspace-File") == session.get("active_workspace_file_id") and (
+        "X-AIDRIN-Workspace-Stale" not in response.headers
+    ):
+        revision = session.get("workspace_input_revision")
+        if revision:
+            response.headers["X-AIDRIN-Workspace-Revision"] = revision
+    return response
 
 
 @core_bp.route("/")
@@ -44,39 +109,101 @@ def homepage():
 
 @core_bp.route("/inspector", methods=["GET", "POST"])
 def inspector():
+    init_workspace()
     if request.method == "POST":
-        file_upload_time_log.info("File upload initiated (workspace)")
-        file = request.files["file"]
+        if "active_file_id" in request.form:
+            file_id = request.form["active_file_id"]
+            entry = next((entry for entry in workspace_files() if entry["id"] == file_id), None)
+            if not entry or not available_workspace_file(entry):
+                abort(404)
+            if entry["id"] != session.get("active_workspace_file_id"):
+                activate_workspace_file(entry)
+            return redirect(url_for("core.inspector"))
 
-        if file:
-            cleared_count = clear_all_user_cache()
-            file_upload_time_log.info(
-                "Cache cleared for new file upload: %d entries removed", cleared_count
+        file_upload_time_log.info("File upload initiated (workspace)")
+        session.pop("upload_error_tab", None)
+        uploads = [file for file in request.files.getlist("file") if file and file.filename]
+        selected_type = (request.form.get("fileTypeSelector") or "").strip()
+        if selected_type != ".custom" and uploads:
+            try:
+                activate_workspace_file(add_workspace_uploads(uploads, selected_type))
+            except (OSError, ValueError) as exc:
+                session["upload_error"] = str(exc) if isinstance(exc, ValueError) else "Unable to save the uploaded files."
+                file_upload_time_log.warning("Workspace upload failed", exc_info=True)
+                return redirect(url_for("core.inspector", upload=1))
+            return redirect(url_for("core.inspector"))
+        if selected_type == ".custom" and not current_app.config.get("ENABLE_WEB_CUSTOM_LOADERS"):
+            abort(403)
+        if selected_type == ".custom":
+            session["upload_error_tab"] = "custom"
+        if selected_type == ".custom" and len(uploads) > 1:
+            session["upload_error"] = "Upload one file at a time with a custom loader."
+            return redirect(url_for("core.inspector", upload=1))
+
+        if uploads:
+            file = uploads[0]
+            clear_all_user_cache()
+            display_name = file.filename
+            upload_entry = save_workspace_upload(file, selected_type)
+            file_path = upload_entry["path"]
+            loader_code = (request.form.get("loader_code") or "").strip()
+            _, ext = os.path.splitext(display_name or "")
+            file_type = (ext or "").lower() or ".custom"
+            if not loader_code:
+                try:
+                    os.remove(file_path)
+                except OSError:
+                    pass
+                session["upload_error"] = (
+                    "Custom loader code is required when using "
+                    "'Other / custom loader'. Define load(path, **kwargs) "
+                    "that returns a pandas DataFrame."
+                )
+                return redirect(url_for("core.inspector"))
+
+            from aidrin.file_handling.custom_loader import (
+                CustomLoaderError,
+                load_dataframe as load_via_custom_loader,
             )
 
-            display_name = file.filename
-            filename = f"{uuid.uuid4().hex}_{secure_filename(file.filename)}"
-            file_path = os.path.join(current_app.config["UPLOAD_FOLDER"], filename)
-            # Defense in depth: confirm the destination stays inside the upload
-            # folder before writing, so a bypass of secure_filename can never
-            # steer the write to an arbitrary location.
-            file_path = confine_to_upload_folder(file_path)
-            if not file_path:
-                file_upload_time_log.error("Rejected unsafe upload path: %s", filename)
+            loaders_folder = current_app.config.get("CUSTOM_LOADERS_FOLDER")
+            if not loaders_folder:
+                loaders_folder = os.path.join(
+                    tempfile.gettempdir(), "aidrin_custom_loaders",
+                )
+            os.makedirs(loaders_folder, exist_ok=True)
+            # One script per upload: Celery tasks queued for an earlier
+            # dataset keep running the loader they were submitted with.
+            loader_path = os.path.join(
+                loaders_folder, f"custom_loader_{uuid.uuid4().hex}.py"
+            )
+            with open(loader_path, "w", encoding="utf-8") as handle:
+                handle.write(loader_code)
+            spec = f"{loader_path}:load"
+            try:
+                load_via_custom_loader(spec, file_path)
+                upload_entry["file_type"] = file_type
+                entry = add_custom_workspace_upload(upload_entry, spec)
+            except Exception as exc:
+                # Remove only this attempt's files; the previous dataset
+                # and its loader stay active.
+                for path in (file_path, loader_path):
+                    try:
+                        os.remove(path)
+                    except OSError:
+                        pass
+                if isinstance(exc, CustomLoaderError):
+                    session["upload_error"] = describe_loader_error(exc, file_path, display_name)
+                else:
+                    session["upload_error"] = (
+                        f"Custom loader failed for '{display_name}': "
+                        f"{type(exc).__name__}: {exc}"
+                    )
+                file_upload_time_log.error(
+                    "Upload custom loader failed: %s", exc, exc_info=True
+                )
                 return redirect(url_for("core.inspector"))
-            file.save(file_path)
-
-            session["uploaded_file_name"] = display_name
-            session["uploaded_file_path"] = file_path
-            session["uploaded_file_type"] = request.form.get("fileTypeSelector")
-            session.pop("selected_keys", None)
-
-            # Track files this session created so /clear removes only these,
-            # never files belonging to other concurrent sessions.
-            owned_files = session.get("owned_files", [])
-            if file_path not in owned_files:
-                owned_files.append(file_path)
-            session["owned_files"] = owned_files
+            activate_workspace_file(entry)
 
             return redirect(url_for("core.inspector"))
 
@@ -100,10 +227,31 @@ def inspector():
         uploaded_file_name = ""
         file_type = ""
 
+    try:
+        files = workspace_files()
+    except (OSError, ValueError):
+        file_upload_time_log.warning("Workspace inventory could not be loaded", exc_info=True)
+        files = []
+    active_id = session.get("active_workspace_file_id")
+    if active_id and not any(entry["id"] == active_id for entry in files):
+        reset_workspace_selection()
+        session["upload_error"] = "The file workspace expired. Upload or import your files again."
+        uploaded_file_path = uploaded_file_name = file_type = ""
+    if not uploaded_file_path and not session.get("globus_file_path"):
+        available = [entry for entry in files if available_workspace_file(entry)]
+        active_id = session.get("active_workspace_file_id")
+        entry = next((entry for entry in available if entry["id"] == active_id), available[0] if available else None)
+        if entry:
+            activate_workspace_file(entry)
+            uploaded_file_path = session.get("uploaded_file_path", "")
+            uploaded_file_name = session.get("uploaded_file_name", "")
+            file_type = session.get("uploaded_file_type", "")
+
+    show_upload = request.args.get("upload") == "1" or bool(session.get("upload_error"))
     file_preview = None
     current_checked_keys = None
 
-    if uploaded_file_path and file_type in [".h5", ".json", ".npz"]:
+    if uploaded_file_path and file_type in [".h5", ".json", ".npz", ".root"]:
         try:
             if file_type in READER_MAP:
                 reader = READER_MAP[file_type](uploaded_file_path, file_upload_time_log)
@@ -135,6 +283,9 @@ def inspector():
     from web.llm import is_llm_available
     llm_available = is_llm_available()
     llm_configured = bool(session.get("llm_config", {}).get("api_key"))
+
+    # Intent-based metric recommendations (needs no LLM)
+    from aidrin.intent import CUSTOM_PROFILE_OPTION_VALUE, INTENTS
     globus_authenticated = session.get("globus_authenticated", False)
 
     # Globus remote file — treat as "uploaded" for sidebar/panels visibility
@@ -142,37 +293,58 @@ def inspector():
     globus_file_name = session.get("globus_file_name", "")
     globus_file_type = session.get("globus_file_type", "")
     globus_endpoint_id = session.get("globus_endpoint_id", "")
+    globus_capabilities = session.get("globus_capabilities", [])
     globus_mode = bool(globus_file_path and globus_authenticated)
 
     # If Globus mode, use globus file info for template (shows sidebar + panels)
-    effective_file_path = uploaded_file_path or globus_file_path
-    effective_file_name = uploaded_file_name or globus_file_name
-    effective_file_type = file_type or globus_file_type
+    effective_file_path = globus_file_path if globus_mode else uploaded_file_path
+    effective_file_name = globus_file_name if globus_mode else uploaded_file_name
+    effective_file_type = globus_file_type if globus_mode else file_type
 
     try:
+        upload_error = session.pop("upload_error", None)
+        upload_error_tab = session.pop("upload_error_tab", None)
         return render_template(
             "inspector.html",
-            uploaded_file_path=effective_file_path or "",
+            uploaded_file_path="" if show_upload else effective_file_path or "",
+            show_upload=show_upload,
+            workspace_files=[{key: entry[key] for key in ("id", "name", "file_type", "source")} for entry in files],
+            local_workspace_files=[{"id": entry["id"], "name": entry["name"]} for entry in files
+                                   if entry["source"] == "local" and not entry.get("custom_loader_spec")],
+            active_file_id=session.get("active_workspace_file_id"),
+            workspace_input_revision=session.get("workspace_input_revision", ""),
             uploaded_file_name=effective_file_name or "",
             file_type=effective_file_type or "",
             supported_file_types=SUPPORTED_FILE_TYPES,
+            upload_file_types=list(SUPPORTED_FILE_TYPES),
+            custom_loaders_enabled=current_app.config.get("ENABLE_WEB_CUSTOM_LOADERS", False),
+            upload_error=upload_error,
+            upload_error_tab=upload_error_tab,
+            globus_file_types=GLOBUS_FILE_TYPES,
             file_preview=file_preview if file_preview is not None else [],
             current_checked_keys=current_checked_keys
             if current_checked_keys is not None
             else [],
             globus_available=globus_available,
             globus_authenticated=globus_authenticated,
-            globus_mode=globus_mode,
+            globus_mode=globus_mode and not show_upload,
             globus_endpoint_id=globus_endpoint_id,
+            globus_capabilities=globus_capabilities,
             llm_available=llm_available,
             llm_configured=llm_configured,
+            intent_options=INTENTS,
+            custom_profile_option_value=CUSTOM_PROFILE_OPTION_VALUE,
+            intent_asked=bool(session.get("intent")),
         )
     except Exception as e:
         file_upload_time_log.error("Error rendering workspace: %s", e, exc_info=True)
         return "<h1>Workspace render error</h1>", 500
 
 
-_SAMPLE_DATA_TYPES = {"csv", "json", "h5", "parquet", "xlsx", "npz", "dcat"}
+_SAMPLE_DATA_TYPES = {
+    "csv", "json", "h5", "parquet", "xlsx", "npz", "dcat", "root",
+    "croissant", "rocrate", "datacite",
+}
 
 
 @core_bp.route("/sample-data/<file_type>/<path:filename>")
@@ -203,6 +375,37 @@ def retrieve_uploaded_file():
     return jsonify({"error": "No file path found"}), 404
 
 
+# Session keys /clear keeps: user-level settings and credentials that are not
+# tied to the dataset being cleared.
+PRESERVED_ON_CLEAR = ("llm_config", "globus_tokens", "globus_authenticated")
+
+
+@core_bp.get("/workspace/summary")
+def workspace_summary():
+    from aidrin.file_handling.custom_loader import using_builtin_readers
+
+    files = []
+    with using_builtin_readers():
+        for entry in workspace_files():
+            row = {key: entry[key] for key in ("id", "name", "file_type", "source")}
+            if entry["source"] == "local":
+                row.update(summarize_workspace_file(entry["path"], entry["name"], entry["file_type"], loader=entry.get("custom_loader_spec")))
+            else:
+                row.update(entry["summary"])
+            files.append(row)
+    return jsonify({
+        "files": files,
+        "totals": {key: sum(file.get(key, 0) for file in files) for key in ("records", "size")},
+    })
+
+
+@core_bp.post("/workspace/files/<file_id>/remove")
+def remove_file(file_id):
+    if not remove_workspace_file(file_id):
+        abort(404)
+    return redirect(url_for("core.inspector", _anchor="batch-overview" if workspace_files() else None))
+
+
 @core_bp.route("/clear", methods=["GET", "POST"])
 def clear_file():
     file_upload_time_log.info("Clearing File")
@@ -222,8 +425,14 @@ def clear_file():
             except Exception as e:
                 file_upload_time_log.warning("Failed to cancel Globus tasks on clear: %s", e)
 
-    # Capture this session's own files before clearing the session.
-    owned_files = session.get("owned_files", [])
+    clear_workspace_uploads()
+
+    # State that belongs to the user rather than to the dataset being cleared,
+    # so it survives starting a new configuration. Globus sign-out has its own
+    # explicit action (/globus/disconnect), as does the LLM key (/llm/disconnect).
+    preserved = {
+        key: session[key] for key in PRESERVED_ON_CLEAR if key in session
+    }
 
     session.pop("uploaded_file_path", None)
     session.pop("uploaded_file_name", None)
@@ -231,15 +440,23 @@ def clear_file():
     session.pop("minimize_preview", None)
     session.clear()
 
-    try:
-        for file_path in owned_files:
-            if file_path and os.path.isfile(file_path):
-                os.remove(file_path)
-    except Exception:
-        file_upload_time_log.error("File Clear Failure: Unable to clear files", exc_info=True)
-        return jsonify({"success": False, "error": "An internal error occurred"}), 500
+    session.update(preserved)
 
     return redirect(url_for("core.inspector"))
+
+
+def _selection_inventory(file_path, file_type):
+    reader = rootReader if file_type == ".root" else hdf5Reader
+    return reader(file_path, file_upload_time_log).inventory()
+
+
+def _selection_message(file_type):
+    if file_type == ".root":
+        return "This ROOT file contains multiple trees. Select one tree to analyze."
+    return (
+        "This HDF5 file contains multiple datasets with different shapes. "
+        "Select 1D datasets of the same length, or fields that share a grid, to analyze."
+    )
 
 
 @core_bp.route("/filter-file", methods=["POST"])
@@ -260,41 +477,40 @@ def filter_file():
 
         file_path = confine_to_upload_folder(session.get("uploaded_file_path"))
         file_type = session.get("uploaded_file_type")
-        if file_path and file_type == ".h5" and len(keys_list) > 1:
-            inv = hdf5Reader(file_path, file_upload_time_log).inventory()
-            if inv["type"] == "multi_dataset":
-                ds_by_path = {ds["path"]: ds for ds in inv["datasets"]}
-                lengths = set()
-                for key in keys_list:
-                    ds = ds_by_path.get(key)
-                    if not ds:
-                        return jsonify(
-                            {"success": False, "error": f"Unknown dataset: {key}"}
-                        ), 400
-                    if ds["ndim"] != 1:
-                        return jsonify(
-                            {
-                                "success": False,
-                                "error": (
-                                    f"'{key}' is not a 1D array. Select 1D datasets "
-                                    "with the same length, or choose a single 2D dataset."
-                                ),
-                            }
-                        ), 400
-                    lengths.add(ds["shape"][0] if ds["shape"] else 0)
-                if len(lengths) > 1:
-                    return jsonify(
-                        {
-                            "success": False,
-                            "error": (
-                                "Selected datasets must have the same length to merge "
-                                "into one table."
-                            ),
-                        }
-                    ), 400
+        if file_type == ".root":
+            if not file_path or not os.path.isfile(file_path):
+                return jsonify({"success": False, "error": "No ROOT file in session"}), 400
+            if len(keys_list) != 1:
+                return jsonify({"success": False, "error": "Select exactly one ROOT tree."}), 400
+            inv = _selection_inventory(file_path, file_type)
+            if keys_list[0] not in {ds["path"] for ds in inv["datasets"]}:
+                return jsonify({"success": False, "error": "The selected ROOT tree was not found."}), 400
+            clear_all_user_cache()
 
+        if file_path and file_type == ".h5":
+            reader = hdf5Reader(file_path, file_upload_time_log)
+            if reader.inventory()["type"] == "multi_dataset":
+                # The reader owns what a usable selection is. Keeping a second
+                # copy of the rule here is what let the picker keep rejecting
+                # grid selections after the reader learned to read them.
+                error = reader.validate_selection(keys_list)
+                if error:
+                    return jsonify({"success": False, "error": error}), 400
+
+        if session.get("selected_keys") != keys_list:
+            advance_workspace_input_revision()
         session["selected_keys"] = keys_list
         session["minimize_preview"] = True
+        # Recommendations were computed for the previous column selection.
+        session.pop("intent", None)
+        # The file name is unchanged across an HDF5 key switch, so the cached
+        # recommendation payload (keyed on file name, not selected_keys) would
+        # otherwise survive and be served back on the next panel restore.
+        file_name = session.get("uploaded_file_name")
+        if file_name:
+            current_app.TEMP_RESULTS_CACHE.pop(
+                f"user:{get_current_user_id()}:{dataset_cache_identity(file_name)}:intent", None
+            )
 
         return jsonify({"success": True, "message": "File filtered successfully"})
     except Exception as e:
@@ -304,25 +520,28 @@ def filter_file():
 
 @core_bp.route("/clear-dataset-selection", methods=["POST"])
 def clear_dataset_selection():
-    """Clear HDF5 dataset selection so the user can pick different arrays."""
+    """Clear dataset selection so the user can pick different arrays or trees."""
     try:
-        file_path = session.get("uploaded_file_path")
+        file_path = confine_to_upload_folder(session.get("uploaded_file_path"))
         file_type = session.get("uploaded_file_type")
-        if not file_path or file_type != ".h5":
-            return jsonify({"success": False, "message": "No HDF5 file in session"}), 400
+        if not file_path or file_type not in {".h5", ".root"}:
+            return jsonify({"success": False, "message": "No HDF5 or ROOT file in session"}), 400
 
         previous = session.get("selected_keys") or []
         if isinstance(previous, str):
             previous = [key.strip() for key in previous.split(",") if key.strip()]
         session.pop("selected_keys", None)
+        if previous:
+            advance_workspace_input_revision()
         session.pop("minimize_preview", None)
+        session.pop("intent", None)
 
         cleared_count = clear_all_user_cache()
         file_upload_time_log.info(
-            "HDF5 dataset selection cleared (%d cache entries removed)", cleared_count
+            "Dataset selection cleared (%d cache entries removed)", cleared_count
         )
 
-        inv = hdf5Reader(file_path, file_upload_time_log).inventory()
+        inv = _selection_inventory(file_path, file_type)
         if inv["type"] != "multi_dataset":
             return jsonify(
                 {"success": False, "message": "This file does not require dataset selection"}
@@ -335,10 +554,8 @@ def clear_dataset_selection():
                 "datasets": inv["datasets"],
                 "groups": inv.get("groups", []),
                 "current_checked_keys": previous,
-                "message": (
-                    "This HDF5 file contains multiple datasets with different shapes. "
-                    "Select one or more compatible datasets (same length) to analyze."
-                ),
+                "file_type": file_type,
+                "message": _selection_message(file_type),
             })
         )
     except Exception as e:
@@ -421,9 +638,15 @@ def cached_result(metric_name):
             return jsonify(ensure_json_serializable(cached_fair))
         return jsonify({"cached": False})
 
-    cache_key = f"user:{user_id}:file:{file_name}:{metric_name}"
+    cache_key = f"user:{user_id}:{dataset_cache_identity(file_name)}:{metric_name}"
     entry = current_app.TEMP_RESULTS_CACHE.get(cache_key)
     if entry and entry.get("data"):
+        selection = entry.get("collection_file_ids")
+        if selection is not None:
+            current = {file["id"] for file in workspace_files() if file["source"] == "local" and available_workspace_file(file)}
+            if not selection <= current or (entry.get("collection_scope") == "all" and selection != current):
+                current_app.TEMP_RESULTS_CACHE.pop(cache_key, None)
+                return jsonify({"cached": False})
         resp = {"cached": True, "data": entry["data"]}
         if entry.get("_llm_explanations"):
             resp["llm_explanations"] = entry["_llm_explanations"]
@@ -454,7 +677,7 @@ def summary_statistics():
             return jsonify({"success": False, "message": "File type not set in session"}), 200
 
         selected = []
-        if file_type == ".h5":
+        if file_type in {".h5", ".root"}:
             selected = session.get("selected_keys") or []
             if isinstance(selected, str):
                 selected = [key.strip() for key in selected.split(",") if key.strip()]
@@ -471,8 +694,8 @@ def summary_statistics():
         if cached_entry:
             current_app.TEMP_RESULTS_CACHE.pop(cache_key, None)
 
-        if file_type == ".h5":
-            inv = hdf5Reader(file_path, file_upload_time_log).inventory()
+        if file_type in {".h5", ".root"}:
+            inv = _selection_inventory(file_path, file_type)
             if inv["type"] == "multi_dataset" and not selected:
                 return jsonify(
                     ensure_json_serializable({
@@ -481,24 +704,39 @@ def summary_statistics():
                         "datasets": inv["datasets"],
                         "groups": inv.get("groups", []),
                         "current_checked_keys": selected,
-                        "message": (
-                            "This HDF5 file contains multiple datasets with "
-                            "different shapes. Select one or more compatible "
-                            "datasets (same length) to analyze."
-                        ),
+                        "file_type": file_type,
+                        "message": _selection_message(file_type),
                     })
                 ), 200
 
-        file_info = (file_path, file_name, file_type)
+        file_info = build_file_info(file_path, file_name, file_type, selected)
         df, load_error = load_dataframe(file_info)
         if load_error:
             return jsonify({"success": False, "message": load_error}), 200
 
-        # Restrict to numeric columns: describe() would otherwise fall back to
-        # object-column stats (top/freq are strings) and the numeric formatter
-        # below would fail on them. Datasets with no numerical features simply
-        # get an empty numerical summary (issue #125).
-        numeric_df = df.select_dtypes(include="number")
+        # Classify columns by *semantic role* rather than raw dtype, so numeric
+        # codes (e.g. a class label) and identifiers (e.g. a near-unique index)
+        # are not summarized as if they were continuous measurements. User
+        # overrides stored in the session take precedence over the heuristic.
+        role_overrides = session.get("column_roles", {})
+        column_roles = infer_column_roles(df, role_overrides)
+        continuous_columns = [c for c in df.columns if column_roles[c] == "continuous"]
+        categorical_columns = [c for c in df.columns if column_roles[c] == "categorical"]
+        identifier_columns = [c for c in df.columns if column_roles[c] == "identifier"]
+
+        # describe() runs only on continuous columns. Datasets with no continuous
+        # features simply get an empty numerical summary (issue #125).
+        #
+        # A column's role can be a user override rather than the inferred dtype
+        # (e.g. forcing a text column to "continuous"), so coerce to numeric here
+        # too — the same treatment summary_histograms/continuous_bars already
+        # give it — rather than handing describe() raw strings: its "top"/"freq"
+        # stats for an object column reach the formatter below, whose abs(x)
+        # raises TypeError on a string and 500s the whole overview.
+        numeric_df = df[continuous_columns].apply(lambda s: pd.to_numeric(s, errors="coerce"))
+        # A column that coerced to all-NaN has nothing to summarize; keeping it
+        # would describe() it into a column of literal "nan" strings.
+        numeric_df = numeric_df.dropna(axis=1, how="all")
         if numeric_df.shape[1] == 0:
             summary_statistics = {}
         else:
@@ -506,20 +744,13 @@ def summary_statistics():
                 lambda x: round(x, 2) if x == 0 or abs(x) >= 0.001 else f"{x:.2e}"
             ).to_dict()
 
-        histograms = summary_histograms(df)
-
-        # Booleans are treated as categorical (they're excluded from describe()
-        # and select_dtypes("number") above, so they belong with the categorical
-        # summary, not the numerical one).
-        numerical_columns = [
-            col for col, dtype in df.dtypes.items()
-            if pd.api.types.is_numeric_dtype(dtype) and not pd.api.types.is_bool_dtype(dtype)
-        ]
-        categorical_columns = [
-            col for col, dtype in df.dtypes.items()
-            if pd.api.types.is_string_dtype(dtype) or pd.api.types.is_bool_dtype(dtype)
-        ]
-        all_features = numerical_columns + categorical_columns
+        # KDE curves for continuous columns; value-count bars for categorical
+        # ones (a KDE of a discrete code is meaningless). Identifiers get neither.
+        histograms = summary_histograms(df, columns=continuous_columns)
+        categorical_histograms = categorical_bars(df, categorical_columns)
+        # Binned twin of each KDE curve, so the reader can switch a continuous
+        # chart to bars when the data is effectively discrete (issue #212).
+        histogram_bars = continuous_bars(df, columns=continuous_columns)
 
         for v in summary_statistics.values():
             for old_key in list(v.keys()):
@@ -527,9 +758,12 @@ def summary_statistics():
                     new_key = old_key.replace("%", "th percentile")
                     v[new_key] = v.pop(old_key)
 
-        hdf5_multi_dataset = bool(selected)
+        hdf5_multi_dataset = file_type == ".h5" and bool(selected)
         selected_dataset_keys = selected
 
+        # Per-column summary for categorical features (numeric codes included).
+        # Reports non-null count, distinct values, the most frequent value, its
+        # frequency, and that frequency as a percentage of the non-null values.
         categorical_summary = {}
         for col in categorical_columns:
             # value_counts() and nunique() both hash, so a column holding
@@ -550,18 +784,39 @@ def summary_statistics():
                 "freq_pct": round(freq / count * 100, 1) if count else 0.0,
             }
 
+        # Compact per-identifier note (excluded from stats/plots).
+        identifier_summary = {
+            str(col): {
+                "count": int(df[col].notna().sum()),
+                "unique": int(df[col].nunique(dropna=True)),
+            }
+            for col in identifier_columns
+        }
+
+        all_features = continuous_columns + categorical_columns
+
         response_data = ensure_json_serializable({
             "success": True,
             "message": "File uploaded successfully",
             "records_count": len(df),
             "features_count": len(df.columns),
             "categorical_features": list(categorical_columns),
-            "numerical_features": list(numerical_columns),
+            "numerical_features": list(continuous_columns),
+            "identifier_features": list(identifier_columns),
             "all_features": all_features,
+            "column_roles": {str(c): r for c, r in column_roles.items()},
             "summary_statistics": summary_statistics,
             "categorical_summary": categorical_summary,
+            "identifier_summary": identifier_summary,
             "histograms": histograms,
+            "categorical_histograms": categorical_histograms,
+            "histogram_bars": histogram_bars,
             "hdf5_multi_dataset": hdf5_multi_dataset,
+            # Columns the reader had to exclude to produce a tabular frame
+            # (e.g. array-valued ROOT branches); disclosed so features_count
+            # is not read as the whole dataset.
+            "excluded_columns": dropped_columns(df),
+            "root_tree_selected": file_type == ".root" and bool(selected),
             "selected_dataset_keys": selected_dataset_keys,
         })
         current_app.TEMP_RESULTS_CACHE[cache_key] = {
@@ -573,6 +828,34 @@ def summary_statistics():
     except Exception as e:
         file_upload_time_log.error("Error computing summary statistics: %s", e, exc_info=True)
         return jsonify({"success": False, "message": "An internal error occurred"})
+
+
+@core_bp.route("/column-roles", methods=["POST"])
+def set_column_roles():
+    """Persist user overrides of inferred column roles for the current session.
+
+    Accepts a JSON body ``{"column_roles": {col: role}}`` (or a bare
+    ``{col: role}`` map). The full override set replaces any previous one, so
+    sending ``{}`` resets to the inferred defaults. The Data Overview re-fetches
+    ``/summary-statistics`` afterwards to recompute with the new roles.
+    """
+    try:
+        data = request.get_json(silent=True) or {}
+        overrides = data.get("column_roles", data)
+        if not isinstance(overrides, dict):
+            return jsonify({"success": False, "message": "Invalid payload"}), 200
+        valid_roles = {"continuous", "categorical", "identifier"}
+        cleaned = {str(c): r for c, r in overrides.items() if r in valid_roles}
+        if session.get("column_roles", {}) != cleaned:
+            advance_workspace_input_revision()
+        session["column_roles"] = cleaned
+        # Overrides change which columns each metric treats as numeric/categorical,
+        # so any cached metric results are now stale.
+        clear_all_user_cache()
+        return jsonify({"success": True, "column_roles": cleaned})
+    except Exception as e:
+        file_upload_time_log.error("Error setting column roles: %s", e, exc_info=True)
+        return jsonify({"success": False, "message": "An internal error occurred"}), 200
 
 
 @core_bp.route("/feature-set", methods=["POST"])
@@ -587,10 +870,12 @@ def extract_features():
         if not file_type:
             return jsonify({"success": False, "message": "File type not set in session"}), 200
 
-        file_info = (file_path, file_name, file_type)
+        file_info = build_file_info(file_path, file_name, file_type)
         df, load_error = load_dataframe(file_info)
         if load_error:
             return jsonify({"success": False, "message": load_error}), 200
+
+        remember_interval_sample(file_info, df)
 
         numerical_columns = [
             col for col, dtype in df.dtypes.items() if pd.api.types.is_numeric_dtype(dtype)
@@ -599,6 +884,7 @@ def extract_features():
             col for col, dtype in df.dtypes.items() if pd.api.types.is_string_dtype(dtype)
         ]
         all_features = numerical_columns + categorical_columns
+        datetime_features = [col for col, dtype in df.dtypes.items() if pd.api.types.is_datetime64_any_dtype(dtype)]
 
         class_imbalance_features = [
             col for col in all_features if safe_nunique(df[col]) <= 30
@@ -612,6 +898,9 @@ def extract_features():
             "categorical_features": list(categorical_columns),
             "numerical_features": list(numerical_columns),
             "all_features": all_features,
+            "datetime_features": datetime_features,
+            "grouped_columns": [name for name in df.columns if isinstance(name, str)],
+            "suggested_time_column": suggest_time_column(df, all_features, datetime_features, categorical_columns),
             "class_imbalance_features": class_imbalance_features,
         }
         return jsonify(response_data)

@@ -11,6 +11,9 @@ let activePanel = "data-overview";
 let codeMirrorEditor = null;
 let lastMetricResult = null; // Store last result for JSON download
 let _readinessReportLoaded = false; // Lazy-load guard for the Readiness Report panel
+let _intentRestored = false; // Lazy-load guard for restoring cached intent recommendations
+let _intentSubmitInFlight = false; // Re-entrancy guard: one /intent/recommend request at a time
+let _lastIntentPayload = null; // Last /intent/recommend or /intent/profile response, for the profile save editor
 
 const _READINESS_REPORT_SECTIONS = [
   "dataset-overview",
@@ -39,6 +42,13 @@ function _readinessTruncatedListItems(items, maxItems, renderItem) {
 
 let customOutlierTargets = [];
 let fileReferenceTargets = [];
+const globusDiscoveryCache = new Map();
+let variableUnitMetadata = null;
+let variableUnitCatalog = [];
+let variableUnitDraftKinds = {};
+let variableUnitMetadataDirty = false;
+let variableUnitPage = 0;
+const VARIABLE_UNIT_PAGE_SIZE = 10;
 let customOutlierRuleCounter = 0;
 let targetPickerDocumentHandlerRegistered = false;
 
@@ -89,9 +99,11 @@ function setTargetPickerOpen(picker, open) {
   const { button, menu, search } = targetPickerElements(picker);
   if (!button || !menu) return;
   const shouldOpen = Boolean(open) && !button.disabled;
+  const restoreFocus = !shouldOpen && menu.contains(document.activeElement);
   menu.classList.toggle("hidden", !shouldOpen);
   button.setAttribute("aria-expanded", String(shouldOpen));
   if (shouldOpen) search?.focus();
+  else if (restoreFocus && !button.disabled) button.focus();
 }
 
 function setTargetPickerEnabled(picker, enabled) {
@@ -306,79 +318,500 @@ function toggleFileReferenceTargetControl(enabled) {
     );
 }
 
+function applyFileReferenceOptions(data, executionLocation) {
+  const checkbox = document.getElementById(
+    "toggleButton_file_reference_validation",
+  );
+  const message = document.getElementById("file-reference-message");
+  if (!checkbox) return;
+  const config = data.file_reference || {
+    enabled: false,
+    roots: [],
+    message: window.AIDRIN_GLOBUS_MODE
+      ? "This Globus Compute worker does not support file-reference validation. Upgrade AIDRIN on the endpoint."
+      : "File-reference validation is unavailable on this AIDRIN server.",
+  };
+  checkbox.disabled = true;
+
+  if (!data.success || !config.enabled) {
+    checkbox.checked = false;
+    toggleFileReferenceTargetControl(false);
+    if (message) {
+      message.textContent =
+        (!data.success && (data.message || data.error)) ||
+        config.message ||
+        "File-reference validation is unavailable.";
+    }
+    return;
+  }
+
+  const targets = (data.targets || []).filter(isFileReferenceTarget);
+  const suggestedName = /(path|file|filename|filepath|location)/i;
+  targets.sort((left, right) => {
+    const leftSuggested = suggestedName.test(left.name) ? 0 : 1;
+    const rightSuggested = suggestedName.test(right.name) ? 0 : 1;
+    return leftSuggested - rightSuggested;
+  });
+
+  fileReferenceTargets = targets;
+  renderTargetPicker(
+    document.getElementById("file-reference-target-picker"),
+    targets,
+    { inputName: "file_reference_targets", suggested: suggestedName },
+  );
+  updateFileReferenceTargetMode();
+
+  const rootSelect = document.getElementById("file-reference-root");
+  if (rootSelect) {
+    rootSelect.replaceChildren();
+    if ((config.roots || []).length !== 1) {
+      const placeholder = document.createElement("option");
+      placeholder.value = "";
+      placeholder.textContent = "Select a configured root";
+      placeholder.disabled = true;
+      placeholder.selected = true;
+      rootSelect.appendChild(placeholder);
+    }
+    (config.roots || []).forEach((root) => {
+      const option = document.createElement("option");
+      option.value = root.id;
+      option.textContent = root.label;
+      rootSelect.appendChild(option);
+    });
+  }
+
+  if (!targets.length) {
+    if (message)
+      message.textContent =
+        "No string-valued targets are available in this dataset.";
+    return;
+  }
+  checkbox.disabled = false;
+  toggleFileReferenceTargetControl(checkbox.checked);
+  if (message) {
+    message.textContent = `Paths are checked on ${executionLocation}. Scans are capped at ${Number(config.scan_limit).toLocaleString()} values by the administrator.`;
+  }
+}
+
 function loadFileReferenceOptions() {
   const checkbox = document.getElementById(
     "toggleButton_file_reference_validation",
   );
   const message = document.getElementById("file-reference-message");
-  if (!checkbox || window.AIDRIN_GLOBUS_MODE) return Promise.resolve();
+  if (!checkbox) return Promise.resolve();
 
-  return fetch("/custom-outlier-targets", { method: "POST" })
-    .then((response) => response.json())
-    .then((data) => {
-      const config = data.file_reference || {};
-      if (!data.success || !config.enabled) {
-        if (message) {
-          message.textContent =
-            config.message ||
-            data.message ||
-            "File-reference validation is unavailable.";
-        }
-        return;
+  if (window.AIDRIN_GLOBUS_MODE) {
+    const capabilities = window.AIDRIN_GLOBUS_CAPABILITIES || [];
+    const unitMessage = document.getElementById("variable-unit-message");
+    if (!capabilities.includes("variable_unit_metadata_v1")) {
+      setVariableUnitEditorEnabled(false);
+      if (unitMessage) {
+        unitMessage.textContent =
+          "Unit metadata audit is unavailable on this endpoint. Upgrade and restart its AIDRIN worker.";
       }
+    }
+  }
 
-      const targets = (data.targets || []).filter(isFileReferenceTarget);
-      const suggestedName = /(path|file|filename|filepath|location)/i;
-      targets.sort((left, right) => {
-        const leftSuggested = suggestedName.test(left.name) ? 0 : 1;
-        const rightSuggested = suggestedName.test(right.name) ? 0 : 1;
-        return leftSuggested - rightSuggested;
-      });
-
-      fileReferenceTargets = targets;
-      renderTargetPicker(
-        document.getElementById("file-reference-target-picker"),
-        targets,
-        { inputName: "file_reference_targets", suggested: suggestedName },
+  const request = window.AIDRIN_GLOBUS_MODE
+    ? loadGlobusTargetDiscovery()
+    : fetchWorkspaceDataset("/custom-outlier-targets", { method: "POST" }).then(
+        (response) => response.json(),
       );
-      updateFileReferenceTargetMode();
 
-      const rootSelect = document.getElementById("file-reference-root");
-      if (rootSelect) {
-        rootSelect.replaceChildren();
-        if ((config.roots || []).length !== 1) {
-          const placeholder = document.createElement("option");
-          placeholder.value = "";
-          placeholder.textContent = "Select a configured root";
-          placeholder.disabled = true;
-          placeholder.selected = true;
-          rootSelect.appendChild(placeholder);
-        }
-        (config.roots || []).forEach((root) => {
-          const option = document.createElement("option");
-          option.value = root.id;
-          option.textContent = root.label;
-          rootSelect.appendChild(option);
-        });
+  return request
+    .then((data) => {
+      const capabilities = window.AIDRIN_GLOBUS_CAPABILITIES || [];
+      if (
+        !window.AIDRIN_GLOBUS_MODE ||
+        capabilities.includes("variable_unit_metadata_v1")
+      ) {
+        setVariableUnitCatalog(data.unit_catalog || []);
+        setVariableUnitMetadata(data.unit_metadata || null);
       }
-
-      if (!targets.length) {
-        if (message)
-          message.textContent =
-            "No string-valued targets are available in this dataset.";
-        return;
-      }
-      checkbox.disabled = false;
-      toggleFileReferenceTargetControl(checkbox.checked);
-      if (message) {
-        message.textContent = `Paths are checked on this AIDRIN server. Web scans are capped at ${Number(config.scan_limit).toLocaleString()} values; use CLI or MCP for larger complete scans.`;
-      }
+      applyFileReferenceOptions(
+        data,
+        window.AIDRIN_GLOBUS_MODE
+          ? "the Globus Compute worker"
+          : "this AIDRIN server",
+      );
     })
     .catch((error) => {
-      if (message)
+      checkbox.checked = false;
+      checkbox.disabled = true;
+      toggleFileReferenceTargetControl(false);
+      if (window.AIDRIN_GLOBUS_MODE) clearGlobusDiscoveryCache();
+      if (message) {
         message.textContent =
           "Unable to load file-reference options: " + error.message;
+      }
     });
+}
+
+async function loadInitialGlobusData() {
+  await loadFileReferenceOptions();
+  fetchGlobusSummary();
+}
+
+function setVariableUnitMetadata(metadata) {
+  if (
+    !metadata ||
+    metadata.format !== "aidrin.variable-unit-metadata" ||
+    metadata.version !== 1 ||
+    !Array.isArray(metadata.variables)
+  ) {
+    setVariableUnitEditorEnabled(false);
+    const message = document.getElementById("variable-unit-message");
+    if (message)
+      message.textContent = "Unable to load the unit metadata audit.";
+    return;
+  }
+  variableUnitMetadata = metadata;
+  variableUnitDraftKinds = {};
+  variableUnitMetadataDirty = false;
+  variableUnitPage = 0;
+  syncVariableUnitMetadata();
+  renderVariableUnitEditor();
+  setVariableUnitEditorEnabled(true);
+  updateVariableUnitAuditSummary();
+}
+
+function setVariableUnitCatalog(catalog) {
+  variableUnitCatalog = Array.isArray(catalog)
+    ? catalog.filter(
+        (group) =>
+          group &&
+          typeof group.quantity === "string" &&
+          Array.isArray(group.variable_terms) &&
+          Array.isArray(group.units),
+      )
+    : [];
+}
+
+function variableUnitChoices(variableName) {
+  const normalizedName = String(variableName || "")
+    .replace(/([a-z])([A-Z])/g, "$1 $2")
+    .toLowerCase();
+  const tokens = new Set(normalizedName.split(/[^a-z0-9]+/).filter(Boolean));
+  const matched = variableUnitCatalog.filter((group) =>
+    group.variable_terms.some((term) => tokens.has(String(term).toLowerCase())),
+  );
+  const recognized = matched.length > 0;
+  const visibleGroups = recognized ? matched : variableUnitCatalog;
+  const seen = new Set();
+  const choices = [];
+  visibleGroups.forEach((group) => {
+    group.units.forEach((item) => {
+      if (!item || typeof item.unit !== "string" || seen.has(item.unit)) return;
+      seen.add(item.unit);
+      choices.push({
+        unit: item.unit,
+        label: `${recognized ? "Suggested" : group.quantity}: ${item.label || item.unit}`,
+      });
+    });
+  });
+  return choices;
+}
+
+function syncVariableUnitMetadata() {
+  const input = document.getElementById("variable-unit-metadata");
+  if (input)
+    input.value = variableUnitMetadata
+      ? JSON.stringify(variableUnitMetadata)
+      : "";
+}
+
+function updateVariableUnitAuditSummary() {
+  const summary = variableUnitMetadata?.summary || {};
+  const counts = summary.counts || {};
+  const total = Number(counts.total || 0);
+  const unresolved = Number(counts.missing || 0);
+  const problems =
+    Number(counts.invalid || 0) +
+    Number(counts.ambiguous || 0) +
+    Number(counts.conflicting || 0);
+  const message = document.getElementById("variable-unit-message");
+  if (message) {
+    if (variableUnitMetadataDirty) {
+      message.textContent = "Unit metadata changes are pending validation.";
+    } else if (!total) {
+      message.textContent = "No logical variables were discovered.";
+    } else if (summary.all_variables_ready) {
+      message.textContent = `All ${total} variables have ready unit metadata.`;
+    } else {
+      message.textContent = `Audit found ${unresolved} unresolved and ${problems} problematic variable${unresolved + problems === 1 ? "" : "s"}.`;
+    }
+  }
+  const progress = document.getElementById("variable-unit-progress");
+  if (progress && variableUnitMetadataDirty) {
+    progress.textContent =
+      "Validate to refresh findings and enable Download JSON.";
+  } else if (progress && total) {
+    const accounted = total - unresolved;
+    progress.textContent = `${accounted} of ${total} variables accounted for. Source data has not been changed.`;
+  }
+  const download = document.getElementById("variable-unit-download");
+  if (download) download.disabled = variableUnitMetadataDirty;
+}
+
+function variableUnitResolutionKind(variable) {
+  return (
+    variableUnitDraftKinds[variable.name] ||
+    variable.resolution?.kind ||
+    "unresolved"
+  );
+}
+
+function updateVariableUnitResolution(name, kind, unit) {
+  const variable = variableUnitMetadata?.variables?.find(
+    (candidate) => candidate.name === name,
+  );
+  if (!variable) return;
+  const normalizedUnit = String(unit || "").trim();
+  if (kind === "unit" && !normalizedUnit) {
+    variableUnitDraftKinds[name] = "unit";
+    variable.resolution = { kind: "unresolved", source: "none" };
+  } else if (kind === "unit") {
+    delete variableUnitDraftKinds[name];
+    variable.resolution = {
+      kind: "unit",
+      unit: normalizedUnit,
+      source: "user",
+    };
+  } else if (kind === "dimensionless") {
+    delete variableUnitDraftKinds[name];
+    variable.resolution = {
+      kind: "dimensionless",
+      unit: "1",
+      source: "user",
+    };
+  } else if (kind === "not_applicable") {
+    delete variableUnitDraftKinds[name];
+    variable.resolution = { kind: "not_applicable", source: "user" };
+  } else {
+    delete variableUnitDraftKinds[name];
+    variable.resolution = { kind: "unresolved", source: "none" };
+  }
+  variableUnitMetadataDirty = true;
+  syncVariableUnitMetadata();
+  renderVariableUnitEditor();
+  updateVariableUnitAuditSummary();
+  if (kind === "unit" && !normalizedUnit) {
+    Array.from(document.querySelectorAll("input[data-variable-unit-name]"))
+      .find((input) => input.dataset.variableUnitName === name)
+      ?.focus();
+  }
+}
+
+function renderVariableUnitEditor() {
+  const body = document.getElementById("variable-unit-editor-body");
+  if (!body) return;
+  const query = String(
+    document.getElementById("variable-unit-search")?.value || "",
+  )
+    .trim()
+    .toLowerCase();
+  const variables = variableUnitMetadata?.variables || [];
+  const filtered = variables.filter((variable) =>
+    `${variable.name} ${variable.dtype || ""}`.toLowerCase().includes(query),
+  );
+  const pageCount = Math.max(
+    1,
+    Math.ceil(filtered.length / VARIABLE_UNIT_PAGE_SIZE),
+  );
+  variableUnitPage = Math.min(variableUnitPage, pageCount - 1);
+  const pageTargets = filtered.slice(
+    variableUnitPage * VARIABLE_UNIT_PAGE_SIZE,
+    (variableUnitPage + 1) * VARIABLE_UNIT_PAGE_SIZE,
+  );
+  body.replaceChildren();
+
+  pageTargets.forEach((variable, rowIndex) => {
+    const row = document.createElement("tr");
+    row.className = "border-t border-gray-200 dark:border-gray-700";
+    const kind = variableUnitResolutionKind(variable);
+    const resolution = variable.resolution || {};
+    const observed = (variable.observed || [])
+      .map((item) => `${item.unit} (${item.source})`)
+      .join(", ");
+
+    const addCell = (text, className) => {
+      const cell = document.createElement("td");
+      cell.className = className || "px-2 py-2";
+      cell.textContent = text;
+      row.appendChild(cell);
+      return cell;
+    };
+    addCell(
+      variable.name,
+      "min-w-0 break-words px-2 py-2 font-medium text-gray-900 dark:text-white",
+    );
+    addCell(variable.dtype || "unknown");
+    addCell(observed || "None");
+
+    const resolutionCell = addCell("");
+    const select = document.createElement("select");
+    select.setAttribute(
+      "aria-label",
+      `Unit metadata resolution for ${variable.name}`,
+    );
+    select.className =
+      "w-full min-w-0 rounded border border-gray-300 bg-white px-2 py-1 text-xs dark:border-gray-600 dark:bg-gray-800";
+    [
+      ["unresolved", "Needs review"],
+      ["unit", "Has a physical unit"],
+      ["dimensionless", "Dimensionless (1)"],
+      ["not_applicable", "No unit applies"],
+    ].forEach(([value, label]) => {
+      const option = document.createElement("option");
+      option.value = value;
+      option.textContent = label;
+      option.selected = value === kind;
+      select.appendChild(option);
+    });
+    resolutionCell.appendChild(select);
+
+    const unitCell = addCell("");
+    const unitInput = document.createElement("input");
+    unitInput.type = "text";
+    unitInput.setAttribute("aria-label", `Unit for ${variable.name}`);
+    unitInput.setAttribute("aria-autocomplete", "list");
+    unitInput.autocomplete = "off";
+    unitInput.value = kind === "unit" ? resolution.unit || "" : "";
+    unitInput.placeholder = "Choose or type a unit";
+    unitInput.title =
+      "Choose a common unit. If needed, type a Pint-compatible unit expression; units unknown to Pint are flagged.";
+    unitInput.disabled = kind !== "unit";
+    unitInput.dataset.variableUnitName = variable.name;
+    unitInput.className =
+      "w-full min-w-0 rounded border border-gray-300 bg-white px-2 py-1 font-mono text-xs disabled:opacity-50 dark:border-gray-600 dark:bg-gray-800";
+    const choices = variableUnitChoices(variable.name);
+    if (choices.length) {
+      const list = document.createElement("datalist");
+      list.id = `variable-unit-choices-${variableUnitPage}-${rowIndex}`;
+      choices.forEach((choice) => {
+        const option = document.createElement("option");
+        option.value = choice.unit;
+        option.label = choice.label;
+        list.appendChild(option);
+      });
+      unitInput.setAttribute("list", list.id);
+      unitCell.appendChild(list);
+    }
+    unitCell.appendChild(unitInput);
+    const finding =
+      kind === "unit" && !String(unitInput.value).trim()
+        ? "Enter a unit"
+        : variableUnitMetadataDirty
+          ? "Pending validation"
+          : variable.finding?.message || "Needs review";
+    addCell(finding);
+
+    select.addEventListener("change", () =>
+      updateVariableUnitResolution(
+        variable.name,
+        select.value,
+        unitInput.value,
+      ),
+    );
+    unitInput.addEventListener("change", () =>
+      updateVariableUnitResolution(variable.name, "unit", unitInput.value),
+    );
+    body.appendChild(row);
+  });
+
+  const summary = document.getElementById("variable-unit-page-summary");
+  if (summary) {
+    const start = filtered.length
+      ? variableUnitPage * VARIABLE_UNIT_PAGE_SIZE + 1
+      : 0;
+    const end = Math.min(
+      filtered.length,
+      (variableUnitPage + 1) * VARIABLE_UNIT_PAGE_SIZE,
+    );
+    summary.textContent = `${start}-${end} of ${filtered.length} variables`;
+  }
+  const previous = document.getElementById("variable-unit-prev");
+  const next = document.getElementById("variable-unit-next");
+  if (previous) previous.disabled = variableUnitPage === 0;
+  if (next) next.disabled = variableUnitPage >= pageCount - 1;
+}
+
+function setVariableUnitEditorEnabled(enabled) {
+  document
+    .querySelectorAll(
+      "#variable-unit-validation-control input, #variable-unit-validation-control select, #variable-unit-validation-control button",
+    )
+    .forEach((element) => {
+      if (!enabled) {
+        element.disabled = true;
+      } else if (element.dataset.variableUnitName) {
+        const variable = variableUnitMetadata?.variables?.find(
+          (candidate) => candidate.name === element.dataset.variableUnitName,
+        );
+        element.disabled =
+          !variable || variableUnitResolutionKind(variable) !== "unit";
+      } else {
+        element.disabled = false;
+      }
+    });
+  const submit = document.getElementById("variable-unit-validate");
+  if (submit) submit.disabled = !enabled;
+}
+
+function downloadVariableUnitMetadata() {
+  if (!variableUnitMetadata || variableUnitMetadataDirty) return;
+  const blob = new Blob([JSON.stringify(variableUnitMetadata, null, 2)], {
+    type: "application/json",
+  });
+  const link = document.createElement("a");
+  link.href = URL.createObjectURL(blob);
+  const datasetName =
+    String(variableUnitMetadata.dataset?.name || "dataset").replace(
+      /\.[^.]+$/,
+      "",
+    ) || "dataset";
+  link.download = `${datasetName}.units.json`;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  URL.revokeObjectURL(link.href);
+}
+
+function importVariableUnitMetadata(file) {
+  if (!file) return;
+  file
+    .text()
+    .then((text) => {
+      const parsed = JSON.parse(text);
+      if (
+        !parsed ||
+        parsed.format !== "aidrin.variable-unit-metadata" ||
+        parsed.version !== 1 ||
+        !Array.isArray(parsed.variables)
+      ) {
+        throw new Error(
+          "Select an AIDRIN unit metadata JSON file (version 1).",
+        );
+      }
+      setVariableUnitMetadata(parsed);
+      variableUnitMetadataDirty = true;
+      syncVariableUnitMetadata();
+      updateVariableUnitAuditSummary();
+    })
+    .catch((error) => {
+      if (typeof showToast === "function") showToast(error.message, "error");
+    });
+}
+
+function adoptValidatedVariableUnitMetadata(result) {
+  const metadata =
+    result?.["Variable Unit Validation"]?.format ===
+    "aidrin.variable-unit-metadata"
+      ? result["Variable Unit Validation"]
+      : result?.format === "aidrin.variable-unit-metadata"
+        ? result
+        : null;
+  if (metadata) setVariableUnitMetadata(metadata);
 }
 
 /**
@@ -414,8 +847,16 @@ function showPanel(panelId, pushHistory) {
   const buttonsContainer = document.getElementById("buttonsContainer");
   if (buttonsContainer) buttonsContainer.style.display = "none";
 
+  if (panelId === "batch-overview") loadWorkspaceOverview();
+
   // Check for cached results and restore them
   _restoreCachedResult(panelId);
+  if (panelId === "data-quality") syncCollectionSelection();
+
+  if (panelId === "intent" && !_intentRestored) {
+    _intentRestored = true;
+    _restoreIntentFromCache();
+  }
 
   // Highlight active sidebar item
   document.querySelectorAll(".sidebar-metric-item").forEach((btn) => {
@@ -458,6 +899,7 @@ function showPanel(panelId, pushHistory) {
 const _panelCacheMap = {
   "data-quality": "data_quality",
   "data-structure": "data_structure",
+  "variable-unit-validation": "variable_unit_validation",
   fairness: "fairness",
   "correlation-analysis": "correlation_analysis",
   "feature-relevance": "feature_relevance",
@@ -483,11 +925,14 @@ function _restoreCachedResult(panelId) {
     }
   }
 
-  fetch("/cached-result/" + metricName)
+  fetchWorkspaceDataset("/cached-result/" + metricName)
     .then((r) => r.json())
     .then((resp) => {
       if (resp.cached && resp.data && activePanel === panelId) {
         lastMetricResult = resp.data;
+        if (panelId === "variable-unit-validation") {
+          adoptValidatedVariableUnitMetadata(resp.data);
+        }
         const resultsSection = document.getElementById("results-section");
         if (resultsSection) resultsSection.style.display = "block";
         const hasLLMCache =
@@ -539,7 +984,30 @@ function _restoreFormState(panelId, state) {
   if (!panel) return;
 
   for (const [key, value] of Object.entries(state)) {
-    if (!value) continue;
+    if (
+      !value ||
+      key === "collection_file_order" ||
+      key === "collection_scope_chosen" ||
+      key === "grouped_file_boundaries"
+    )
+      continue;
+    if (
+      panelId === "variable-unit-validation" &&
+      key === "variable_unit_metadata"
+    )
+      continue;
+
+    if (key === "group columns for grouped time series") {
+      const container = document.getElementById(
+        "groupedTimeSeriesColumnsCheckbox",
+      );
+      const values = Array.isArray(value) ? value : [value];
+      const inputs = Array.from(container.querySelectorAll("input"));
+      if (
+        values.some((value) => !inputs.some((input) => input.value === value))
+      )
+        container.pendingColumns = values;
+    }
 
     // Checkboxes with name matching the key
     const checkboxes = panel.querySelectorAll(
@@ -556,6 +1024,14 @@ function _restoreFormState(panelId, state) {
     // Select dropdowns
     const select = panel.querySelector(`select[name="${key}"]`);
     if (select) {
+      if (
+        select.id === "groupedTimeSeriesTimeDropdown" &&
+        !Array.from(select.options).some((option) => option.value === value)
+      ) {
+        // The current picker may still describe the active file.
+        select.dataset.pendingValue = value;
+        continue;
+      }
       // Handle multi-select
       if (select.multiple) {
         const values = typeof value === "string" ? value.split(",") : [value];
@@ -564,18 +1040,689 @@ function _restoreFormState(panelId, state) {
         });
       } else {
         select.value = value;
+        if (select.id === "groupedTimeSeriesTimeDropdown") {
+          setGroupedTimeColumnSource(select, false);
+        }
       }
       continue;
     }
 
-    // Text/hidden inputs
+    // Text/hidden inputs. Browsers do not let scripts restore file inputs.
     const input = panel.querySelector(
-      `input[name="${key}"]:not([type="checkbox"])`,
+      `input[name="${key}"]:not([type="checkbox"]):not([type="file"]), textarea[name="${key}"]`,
     );
     if (input) {
       input.value = value;
+      if (input.id === "grouped-interval") clearGroupedIntervalSource(input);
     }
   }
+  if (panelId === "data-quality") {
+    restoreCollectionSelection(state);
+    const scope = document.getElementById("collection-scope");
+    if (scope && state.collection_scope_chosen) scope.dataset.chosen = "true";
+    const boundaries = panel
+      .querySelector("form")
+      ?.elements.namedItem("grouped_file_boundaries");
+    if (boundaries && state.grouped_file_boundaries)
+      boundaries.value = state.grouped_file_boundaries;
+
+    const series = document.getElementById("grouped-series");
+    if (
+      !state.grouped_series &&
+      state["group columns for grouped time series"]
+    ) {
+      series.value = "columns";
+    }
+    const grouped = panel.querySelector('[name="grouped time series"]');
+    if (state["grouped time series"] === "yes") grouped.checked = true;
+    toggleValue(grouped);
+    syncGroupedTimeSeriesOptions();
+  }
+}
+
+function syncGroupedTimeSeriesOptions() {
+  const form = document.getElementById("form-data-quality");
+  const grouped = form?.elements.namedItem("grouped time series");
+  if (!grouped) return;
+  const byColumns =
+    document.getElementById("grouped-series").value === "columns";
+  const columns = document.getElementById("grouped-series-columns");
+  columns.hidden = !byColumns;
+  columns.disabled = !byColumns || !grouped.checked;
+  const scope = document.getElementById("collection-scope");
+  if (scope && !scope.dataset.chosen) {
+    const ordinary = form.querySelector(
+      '[data-collection-metric]:checked:not([name="grouped time series"])',
+    );
+    scope.value = grouped.checked && !ordinary ? "all" : "active";
+  }
+  syncCollectionSelection();
+  const boundaries = document.getElementById("grouped-file-boundaries");
+  if (boundaries) {
+    const stacked =
+      scope?.value !== "active" &&
+      document.getElementById("collection-mode")?.value === "stacked";
+    boundaries.hidden = !grouped.checked || !byColumns || !stacked;
+    boundaries.disabled = boundaries.hidden;
+  }
+  refreshGroupedColumnChoices();
+}
+
+document.addEventListener("DOMContentLoaded", () => {
+  const scope = document.getElementById("collection-scope");
+  scope?.addEventListener("change", () => {
+    scope.dataset.chosen = "true";
+  });
+  const selection = document.getElementById("collection-selection");
+  document
+    .getElementById("form-data-quality")
+    ?.addEventListener("change", (event) => {
+      if (
+        selection?.contains(event.target) ||
+        event.target.hasAttribute("data-collection-metric")
+      ) {
+        clearGroupedFormError();
+        syncGroupedTimeSeriesOptions();
+      }
+    });
+});
+
+let activeGroupedColumns = { columns: [] };
+let groupedColumnsKey;
+let groupedColumnsController;
+let groupedColumnsPending = false;
+
+function applyGroupedColumnChoices(
+  columns,
+  suggestion,
+  statusMessage,
+  allowManual = false,
+) {
+  const time = document.getElementById("groupedTimeSeriesTimeDropdown");
+  const groupId = "groupedTimeSeriesColumnsCheckbox";
+  const container = document.getElementById(groupId);
+  if (!time || !container) return;
+  const manualTime = document.getElementById("grouped-time-column-name");
+  const manualGroups = document.getElementById("grouped-series-column-names");
+  const previous =
+    time.dataset.pendingValue ||
+    (time.dataset.detected !== time.value ? time.value : "") ||
+    (!document.getElementById("grouped-manual-time").disabled
+      ? manualTime.value
+      : "");
+  const previousGroups = new Set([
+    ...(container.pendingColumns || []),
+    ...Array.from(
+      container.querySelectorAll("input:checked"),
+      (input) => input.value,
+    ),
+    ...manualGroups.value.split(/\r?\n/).filter(Boolean),
+  ]);
+  for (const id of ["grouped-manual-time", "grouped-manual-series"]) {
+    const field = document.getElementById(id);
+    field.hidden = !allowManual;
+    field.disabled = !allowManual;
+  }
+  const missingGroups = [...previousGroups].filter(
+    (name) => !columns.includes(name),
+  );
+  const groupStatus = document.getElementById("grouped-series-column-status");
+  groupStatus.textContent = "";
+  if (allowManual) manualGroups.value = missingGroups.join("\n");
+  else if (columns.length) {
+    manualGroups.value = "";
+    if (missingGroups.length) {
+      previousGroups.clear();
+      groupStatus.textContent =
+        "Some selected series columns are unavailable. Choose the series columns again.";
+    }
+  }
+  if (columns.length) {
+    delete time.dataset.pendingValue;
+    delete container.pendingColumns;
+  } else {
+    if (previous) time.dataset.pendingValue = previous;
+    if (previousGroups.size) container.pendingColumns = [...previousGroups];
+  }
+  fillDropdown(time.id, columns);
+  const keepTime = columns.includes(previous);
+  if (keepTime) {
+    time.value = previous;
+    manualTime.value = "";
+  } else if (!previous && columns.includes(suggestion)) time.value = suggestion;
+  setGroupedTimeColumnSource(time, !keepTime && Boolean(time.value));
+  if (previous && !keepTime) {
+    if (allowManual) {
+      manualTime.value = previous;
+    } else if (columns.length) {
+      const interval = document.getElementById("grouped-interval");
+      interval.value = "";
+      manualTime.value = "";
+      delete interval.dataset.manual;
+      statusMessage =
+        "Previously selected time column is unavailable. Choose a column.";
+    }
+  }
+  if (
+    allowManual &&
+    document.getElementById("grouped-time-column-name").value
+  ) {
+    time.value = "";
+    delete time.dataset.detected;
+  }
+  if (statusMessage) {
+    const status = document.getElementById("grouped-time-column-status");
+    status.textContent = [status.textContent, statusMessage]
+      .filter(Boolean)
+      .join(" ");
+  }
+  fillCheckboxContainer(
+    groupId,
+    columns,
+    "group columns for grouped time series",
+  );
+  for (const input of container.querySelectorAll("input")) {
+    input.checked = previousGroups.has(input.value);
+  }
+  if (columns.length) updateCheckboxCount(groupId);
+  scheduleGroupedTimingDetection();
+}
+
+async function refreshGroupedColumnChoices() {
+  const form = document.getElementById("form-data-quality");
+  if (!form) return;
+  const inputs = new FormData(form);
+  const scope = inputs.get("collection_scope");
+  const time = document.getElementById("groupedTimeSeriesTimeDropdown");
+  const groupContainer = document.getElementById(
+    "groupedTimeSeriesColumnsCheckbox",
+  );
+  const selected = inputs.getAll("collection_file_id");
+  const collection =
+    inputs.get("grouped time series") === "yes" &&
+    (scope === "all" || scope === "selected") &&
+    !window.AIDRIN_GLOBUS_MODE;
+  if (!collection) {
+    groupedColumnsController?.abort();
+    groupedColumnsKey = null;
+    groupedColumnsPending = false;
+    time.disabled = false;
+    groupContainer.inert = false;
+    applyGroupedColumnChoices(
+      activeGroupedColumns.columns,
+      activeGroupedColumns.suggested_time_column,
+    );
+    return;
+  }
+
+  const request = new URLSearchParams({
+    action: "preview_grouped_columns",
+    collection_scope: scope,
+  });
+  for (const name of ["collection_file_id", "collection_file_order"]) {
+    for (const value of inputs.getAll(name)) request.append(name, value);
+  }
+  const key = request.toString();
+  if (key === groupedColumnsKey) {
+    scheduleGroupedTimingDetection();
+    return;
+  }
+  groupedColumnsKey = key;
+  groupedColumnsController?.abort();
+  if (scope === "selected" && !selected.length) {
+    groupedColumnsPending = false;
+    time.disabled = false;
+    groupContainer.inert = false;
+    applyGroupedColumnChoices([], null, "Choose files to see their columns.");
+    return;
+  }
+  const controller = new AbortController();
+  groupedColumnsController = controller;
+  groupedColumnsPending = true;
+  scheduleGroupedTimingDetection();
+  time.disabled = true;
+  groupContainer.inert = true;
+  document.getElementById("grouped-time-column-status").textContent =
+    "Checking selected files…";
+  const timeout = setTimeout(() => controller.abort(), 650);
+  let preview;
+  try {
+    const response = await fetchWorkspaceDataset("/data-quality", {
+      method: "POST",
+      body: request,
+      signal: controller.signal,
+    });
+    if (response.ok) preview = await response.json();
+  } catch (error) {
+    debugLog("Grouped column preview:", error);
+  } finally {
+    clearTimeout(timeout);
+  }
+  if (key !== groupedColumnsKey || groupedColumnsController !== controller)
+    return;
+  groupedColumnsPending = false;
+  time.disabled = false;
+  groupContainer.inert = false;
+  if (!preview?.columns) {
+    applyGroupedColumnChoices(
+      activeGroupedColumns.columns,
+      null,
+      "Selected files could not be previewed. Choose or enter the exact column name.",
+      true,
+    );
+  } else {
+    const message =
+      !preview.columns.length && preview.complete
+        ? "The selected files have no columns in common."
+        : preview.complete
+          ? ""
+          : `${preview.previewed_files} of ${preview.total_files} files previewed. Choose or enter the exact column name.`;
+    applyGroupedColumnChoices(
+      preview.columns,
+      preview.suggested_time_column,
+      message,
+      !preview.complete,
+    );
+  }
+}
+
+function groupedFormData(form) {
+  const inputs = new FormData(form);
+  const time = inputs.get("grouped_time_column_name");
+  if (time) inputs.set("timestamp column for grouped time series", time);
+  const names = inputs
+    .get("grouped_series_column_names")
+    ?.split(/\r?\n/)
+    .filter(Boolean);
+  if (names?.length) {
+    const key = "group columns for grouped time series";
+    const chosen = new Set(inputs.getAll(key));
+    for (const name of new Set(names)) {
+      if (!chosen.has(name)) inputs.append(key, name);
+    }
+  }
+  return inputs;
+}
+
+function groupedTimingRequest(form) {
+  const inputs = groupedFormData(form);
+  const request = new URLSearchParams({ action: "detect_grouped_timing" });
+  for (const name of [
+    "collection_scope",
+    "collection_file_id",
+    "collection_file_order",
+    "grouped_series",
+    "group columns for grouped time series",
+    "timestamp column for grouped time series",
+    "time kind for grouped time series",
+  ]) {
+    for (const value of inputs.getAll(name)) request.append(name, value);
+  }
+  return request;
+}
+
+function selectGroupedTimeColumn(picker) {
+  document.getElementById("grouped-time-column-name").value = "";
+  setGroupedTimeColumnSource(picker, false);
+  scheduleGroupedTimingDetection();
+}
+
+function enterGroupedTimeColumn(input) {
+  const picker = document.getElementById("groupedTimeSeriesTimeDropdown");
+  if (input.value) {
+    picker.value = "";
+    delete picker.dataset.detected;
+  }
+  scheduleGroupedTimingDetection();
+}
+
+function setGroupedTimeColumnSource(select, detected) {
+  const status = document.getElementById("grouped-time-column-status");
+  delete select.dataset.detected;
+  if (detected) select.dataset.detected = select.value;
+  status.textContent = detected
+    ? "(detected from data)"
+    : !select.value && select.options.length > 1
+      ? "No clear match. Choose a column."
+      : "";
+}
+
+function clearGroupedIntervalSource(input) {
+  delete input.dataset.detected;
+  input.dataset.manual = "true";
+  document.getElementById("grouped-interval-status").textContent = "";
+}
+
+function updateGroupedRunSummary() {
+  const summary = document.getElementById("grouped-run-summary");
+  const form = summary.closest("form");
+  const format = document.getElementById("grouped-time-format");
+  const kind =
+    format.value === "auto" ? format.dataset.detectedKind : format.value;
+  const units =
+    kind === "datetime" ? "seconds" : kind === "numeric" ? "column units" : "";
+  document.getElementById("grouped-interval-unit").textContent =
+    units || "Units depend on time format";
+  summary.hidden = !form.elements.namedItem("grouped time series").checked;
+  if (summary.hidden) return;
+
+  const inputs = groupedFormData(form);
+  const scope = inputs.get("collection_scope");
+  const collection = scope === "all" || scope === "selected";
+  const count = inputs.getAll(
+    scope === "all" ? "collection_file_order" : "collection_file_id",
+  ).length;
+  const stacked = collection && inputs.get("collection_mode") === "stacked";
+  const files = collection
+    ? count
+      ? `${count} ${count === 1 ? "file" : "files"} ${stacked ? "stacked" : "independently"}`
+      : "choose files"
+    : summary.dataset.activeFile
+      ? `${summary.dataset.activeFile} only`
+      : "active file only";
+  const byColumns = inputs.get("grouped_series") === "columns";
+  const columns = inputs.getAll("group columns for grouped time series");
+  const series = byColumns
+    ? columns.length
+      ? `series by ${columns.join(", ")}`
+      : "choose series columns"
+    : "one series per file";
+  const time = inputs.get("timestamp column for grouped time series");
+  const interval = inputs.get("cadence for grouped time series");
+  const summaryUnit = kind === "datetime" ? "s" : units;
+  const details = ["Grouped Time Series", files, series];
+  if (stacked && byColumns) {
+    details.push(
+      inputs.get("grouped_file_boundaries") === "no"
+        ? "continue matching series across files"
+        : "keep series separate by file",
+    );
+  }
+  details.push(
+    time || "choose a time column",
+    Number(interval) > 0
+      ? `interval ${interval}${summaryUnit ? ` ${summaryUnit}` : ""}`
+      : "enter an interval",
+  );
+  summary.textContent = details.join(" · ");
+}
+
+let groupedTimingKey = null;
+let groupedTimingTimer;
+let groupedTimingController;
+
+function scheduleGroupedTimingDetection() {
+  const form = document.getElementById("form-data-quality");
+  if (!form) return;
+  const request = groupedTimingRequest(form);
+  const enabled = form.elements.namedItem("grouped time series").checked;
+  const key = enabled && !groupedColumnsPending ? request.toString() : null;
+  if (key === groupedTimingKey) {
+    updateGroupedRunSummary();
+    return;
+  }
+  groupedTimingKey = key;
+  clearGroupedFormError();
+  clearTimeout(groupedTimingTimer);
+  groupedTimingController?.abort();
+  groupedTimingController = null;
+
+  const interval = document.getElementById("grouped-interval");
+  const intervalStatus = document.getElementById("grouped-interval-status");
+  const format = document.getElementById("grouped-time-format");
+  const formatStatus = document.getElementById("grouped-time-format-status");
+  if (interval.dataset.detected === interval.value) interval.value = "";
+  delete interval.dataset.detected;
+  if (!interval.value && !interval.validity.badInput)
+    delete interval.dataset.manual;
+  intervalStatus.textContent = "";
+  formatStatus.textContent = "";
+  format.options[0].textContent = "Auto-detect";
+  delete format.dataset.detectedKind;
+  updateGroupedRunSummary();
+  if (!enabled || groupedColumnsPending) return;
+
+  const autoFormat = format.value === "auto";
+  const intervalNeeded = () =>
+    !interval.value && !interval.validity.badInput && !interval.dataset.manual;
+  if (!autoFormat && !intervalNeeded()) return;
+  let missing;
+  if (!request.has("timestamp column for grouped time series"))
+    missing = "Choose a time column first.";
+  else if (
+    request.get("collection_scope") === "selected" &&
+    !request.has("collection_file_id")
+  )
+    missing = "Choose files to check first.";
+  else if (
+    request.get("grouped_series") === "columns" &&
+    !request.has("group columns for grouped time series")
+  ) {
+    missing = "Choose the columns that identify each series first.";
+  }
+  if (missing || window.AIDRIN_GLOBUS_MODE) {
+    if (intervalNeeded())
+      intervalStatus.textContent = missing || "Enter the expected interval.";
+    return;
+  }
+
+  groupedTimingTimer = setTimeout(async () => {
+    if (autoFormat) formatStatus.textContent = "Detecting…";
+    if (intervalNeeded()) intervalStatus.textContent = "Detecting…";
+    request.set("estimate_interval", intervalNeeded() ? "yes" : "no");
+    if (!autoFormat && !intervalNeeded()) return;
+    await detectGroupedTiming(
+      request,
+      key,
+      format,
+      formatStatus,
+      interval,
+      intervalStatus,
+      intervalNeeded,
+    );
+  }, 150);
+}
+
+async function detectGroupedTiming(
+  request,
+  key,
+  format,
+  formatStatus,
+  interval,
+  intervalStatus,
+  intervalNeeded,
+) {
+  const controller = new AbortController();
+  groupedTimingController = controller;
+  const timeout = setTimeout(() => controller.abort(), 1150);
+  try {
+    const response = await fetchWorkspaceDataset("/data-quality", {
+      method: "POST",
+      body: request,
+      signal: controller.signal,
+    });
+    const detected = await response.json();
+    if (groupedTimingController !== controller || groupedTimingKey !== key)
+      return;
+    if (format.value === "auto") {
+      if (detected.time_kind) {
+        const name =
+          detected.time_kind === "datetime" ? "Date and time" : "Numeric time";
+        format.options[0].textContent = `Auto-detect · ${name}`;
+        format.dataset.detectedKind = detected.time_kind;
+        formatStatus.textContent = "(detected from data)";
+      } else {
+        formatStatus.textContent = "No clear match in the sample.";
+      }
+    }
+    if (intervalNeeded()) {
+      if (detected.interval > 0) {
+        interval.value = detected.interval;
+        interval.dataset.detected = interval.value;
+        if (groupedInvalidInput === interval) clearGroupedFormError();
+        intervalStatus.textContent =
+          detected.sampled_files < detected.total_files
+            ? `(estimated from data · ${detected.sampled_files} of ${detected.total_files} files sampled)`
+            : "(estimated from data)";
+      } else {
+        intervalStatus.textContent =
+          detected.interval_error ||
+          detected.error ||
+          "Enter the expected interval.";
+      }
+    }
+  } catch (error) {
+    if (groupedTimingController !== controller || groupedTimingKey !== key)
+      return;
+    if (format.value === "auto")
+      formatStatus.textContent = "Format preview unavailable.";
+    if (intervalNeeded()) {
+      intervalStatus.textContent =
+        error.name === "AbortError"
+          ? "Detection timed out. Enter the expected interval."
+          : "Could not detect an interval. Enter it manually.";
+    }
+  } finally {
+    clearTimeout(timeout);
+    if (groupedTimingController === controller && groupedTimingKey === key)
+      updateGroupedRunSummary();
+  }
+}
+
+let groupedInvalidInput;
+
+function clearGroupedFormError() {
+  if (!groupedInvalidInput) return;
+  groupedInvalidInput.removeAttribute("aria-invalid");
+  groupedInvalidInput.removeAttribute("aria-errormessage");
+  groupedInvalidInput = null;
+  const error = document.getElementById("grouped-form-error");
+  error.hidden = true;
+  error.textContent = "";
+}
+
+function showGroupedFormError(
+  input,
+  message,
+  anchor = input.closest("label") || input,
+) {
+  groupedInvalidInput = input;
+  input.setAttribute("aria-invalid", "true");
+  if (message) {
+    const error = document.getElementById("grouped-form-error");
+    anchor.after(error);
+    error.hidden = false;
+    error.textContent = message;
+    input.setAttribute("aria-errormessage", error.id);
+  }
+  const advanced = input.closest("details");
+  if (advanced) advanced.open = true;
+  input.focus();
+  return false;
+}
+
+function validateGroupedTimeSeriesForm(form) {
+  clearGroupedFormError();
+  const formData = groupedFormData(form);
+  if (formData.get("grouped time series") !== "yes") return true;
+  if (
+    formData.get("collection_scope") === "selected" &&
+    !formData.has("collection_file_id")
+  ) {
+    const list = document.getElementById("collection-file-list");
+    const choice =
+      list.querySelector('input[name="collection_file_id"]') ||
+      document.getElementById("collection-scope");
+    return showGroupedFormError(
+      choice,
+      "Choose at least one file to check.",
+      list,
+    );
+  }
+  const picker = document.getElementById("groupedTimeSeriesTimeDropdown");
+  const manualTime = document.getElementById("grouped-time-column-name");
+  const time =
+    !manualTime.matches(":disabled") &&
+    (manualTime.value || picker.options.length === 1)
+      ? manualTime
+      : picker;
+  if (groupedColumnsPending) return false;
+  if (formData.get("grouped_series") === "columns") {
+    const columns = formData.getAll("group columns for grouped time series");
+    const container = document.getElementById("grouped-series-columns");
+    if (!columns.length) {
+      const choice =
+        container.querySelector('input[type="checkbox"]') ||
+        container.querySelector("textarea:enabled") ||
+        document.getElementById("grouped-series");
+      return showGroupedFormError(
+        choice,
+        "Choose at least one column that identifies each series.",
+        container,
+      );
+    }
+    if (columns.includes(time.value)) {
+      return showGroupedFormError(
+        time,
+        "Choose a time column separate from the series identifiers.",
+      );
+    }
+  }
+  if (!time.value) return showGroupedFormError(time, "Choose a time column.");
+
+  const intervalInput = document.getElementById("grouped-interval");
+  const interval = intervalInput.valueAsNumber;
+  if (!Number.isFinite(interval) || interval <= 0) {
+    const status = document.getElementById(
+      "grouped-interval-status",
+    ).textContent;
+    const hasGuidance =
+      !intervalInput.value &&
+      !intervalInput.validity.badInput &&
+      status &&
+      status !== "Detecting…";
+    const message = hasGuidance
+      ? ""
+      : "Enter a positive expected time between samples.";
+    return showGroupedFormError(
+      intervalInput,
+      message,
+      document.getElementById("grouped-interval-field"),
+    );
+  }
+  const variationInput = form.elements.namedItem(
+    "tolerance for grouped time series",
+  );
+  const variation = Number(variationInput.value || 0);
+  if (
+    variationInput.validity.badInput ||
+    !Number.isFinite(variation) ||
+    variation < 0 ||
+    variation >= interval / 2
+  ) {
+    return showGroupedFormError(
+      variationInput,
+      "Enter a nonnegative variation smaller than half the expected interval.",
+    );
+  }
+  for (const [name, message] of [
+    [
+      "expected count for grouped time series",
+      "Enter a whole number of rows greater than zero.",
+    ],
+    [
+      "expected duration for grouped time series",
+      "Enter a time span of zero or greater.",
+    ],
+    [
+      "max findings for grouped time series",
+      "Enter a whole number of findings of zero or greater.",
+    ],
+  ]) {
+    const input = form.elements.namedItem(name);
+    if (!input.validity.valid) return showGroupedFormError(input, message);
+  }
+  return true;
 }
 
 // Handle browser back/forward buttons
@@ -671,6 +1818,11 @@ function withSubmitGuard(button, taskFn) {
  * @param {string} targetUrl - The metric endpoint URL (e.g., '/data-quality')
  */
 async function workspaceSubmit(targetUrl) {
+  if (
+    targetUrl === "/data-quality" &&
+    !validateGroupedTimeSeriesForm(document.getElementById("form-data-quality"))
+  )
+    return;
   // Clear previous results before submitting new ones
   const resultsSection = document.getElementById("results-section");
   if (resultsSection) resultsSection.style.display = "none";
@@ -694,6 +1846,7 @@ async function workspaceSubmit(targetUrl) {
         "skewness",
         "kurtosis",
       ],
+      "/variable-unit-validation": ["variable_unit_validation"],
       "/fairness": ["representation_rate", "statistical_rates"],
       "/feature-relevance": ["feature_relevance"],
       "/correlation-analysis": ["correlations"],
@@ -722,6 +1875,7 @@ async function workspaceSubmit(targetUrl) {
       duplicity_by_features: "Duplicates by Selected Features",
       feature_coverage_ratio: "Feature Coverage Ratio",
       temporal_completeness: "Temporal Completeness",
+      grouped_time_series: "Grouped Time Series",
       null_count_trend: "Null Count Trend",
       representation_rate: "Representation Rate",
       statistical_rates: "Statistical Rate",
@@ -774,6 +1928,37 @@ async function workspaceSubmit(targetUrl) {
         );
         remoteParams.threshold = isNaN(thr) ? 0.9 : thr;
       }
+      if (gFormData.get("grouped time series") === "yes") {
+        selected.push("grouped_time_series");
+        selectedNames.push("Grouped Time Series");
+        remoteParams.group_columns =
+          gFormData.get("grouped_series") === "file"
+            ? null
+            : gFormData.getAll("group columns for grouped time series");
+        remoteParams.sequence_timestamp_column = gFormData.get(
+          "timestamp column for grouped time series",
+        );
+        remoteParams.expected_cadence = Number(
+          gFormData.get("cadence for grouped time series"),
+        );
+        remoteParams.time_kind =
+          gFormData.get("time kind for grouped time series") || "numeric";
+        remoteParams.tolerance = Number(
+          gFormData.get("tolerance for grouped time series") || 0,
+        );
+        remoteParams.max_findings = Number(
+          gFormData.get("max findings for grouped time series") || 100,
+        );
+        const expectedCount = gFormData.get(
+          "expected count for grouped time series",
+        );
+        const expectedDuration = gFormData.get(
+          "expected duration for grouped time series",
+        );
+        if (expectedCount) remoteParams.expected_count = Number(expectedCount);
+        if (expectedDuration)
+          remoteParams.expected_duration = Number(expectedDuration);
+      }
       if (gFormData.get("temporal completeness") === "yes") {
         selected.push("temporal_completeness");
         selectedNames.push("Temporal Completeness");
@@ -821,7 +2006,10 @@ async function workspaceSubmit(targetUrl) {
       }
       remoteParams.selected = selected;
       remoteDisplayName = selectedNames.join(", ");
-    } else if (targetUrl === "/data-structure") {
+    } else if (
+      targetUrl === "/data-structure" ||
+      targetUrl === "/variable-unit-validation"
+    ) {
       remoteName = "data_structure";
       const selected = [];
       const selectedNames = [];
@@ -840,6 +2028,45 @@ async function workspaceSubmit(targetUrl) {
       if (gFormData.get("kurtosis") === "yes") {
         selected.push("kurtosis");
         selectedNames.push("Kurtosis");
+      }
+      if (gFormData.get("file_reference_validation") === "yes") {
+        const targetMatch =
+          gFormData.get("file_reference_target_match") || "exact";
+        const pathTargets = Array.from(
+          gFormData.getAll("file_reference_targets"),
+        )
+          .map((value) => String(value).trim())
+          .filter(Boolean);
+        const rootId = gFormData.get("file_reference_root_id");
+        if (!pathTargets.length || !rootId) {
+          if (typeof showToast === "function") {
+            showToast(
+              !pathTargets.length
+                ? targetMatch === "regex"
+                  ? "Enter a target pattern."
+                  : "Select at least one path-bearing target."
+                : "Select an allowed filesystem root.",
+              "error",
+            );
+          }
+          return;
+        }
+        selected.push("file_reference_validation");
+        selectedNames.push("File Reference Validation");
+        remoteParams.path_targets = pathTargets;
+        remoteParams.target_match = targetMatch;
+        remoteParams.root_id = rootId;
+        remoteParams.base_subdirectory =
+          gFormData.get("file_reference_base_subdirectory") || "";
+        remoteParams.max_results = customOutlierLimitValue(
+          gFormData.get("file_reference_max_results"),
+          100,
+        );
+      }
+      if (gFormData.get("variable_unit_validation") === "yes") {
+        selected.push("variable_unit_validation");
+        selectedNames.push("Unit Metadata Audit");
+        remoteParams.unit_metadata = variableUnitMetadata;
       }
       if (selected.length === 0) {
         if (typeof showToast === "function")
@@ -968,7 +2195,8 @@ async function workspaceSubmit(targetUrl) {
   const form = panel.querySelector("form");
   if (!form) return;
 
-  const formData = new FormData(form);
+  const formData =
+    targetUrl === "/data-quality" ? groupedFormData(form) : new FormData(form);
 
   // Replicate main.js submitForm() field name remapping:
   // The backend expects short names for multi-value checkbox fields,
@@ -1052,6 +2280,13 @@ async function workspaceSubmit(targetUrl) {
   try {
     const formState = {};
     for (const [key, value] of formData.entries()) {
+      if (value instanceof File) continue;
+      if (
+        (key === "timestamp column for grouped time series" ||
+          key === "cadence for grouped time series") &&
+        form.elements.namedItem(key).dataset.detected === value
+      )
+        continue;
       if (formState[key]) {
         // Multi-value: convert to array
         if (!Array.isArray(formState[key])) formState[key] = [formState[key]];
@@ -1059,6 +2294,12 @@ async function workspaceSubmit(targetUrl) {
       } else {
         formState[key] = value;
       }
+    }
+    if (
+      activePanel === "data-quality" &&
+      document.getElementById("collection-scope")?.dataset.chosen === "true"
+    ) {
+      formState.collection_scope_chosen = true;
     }
     sessionStorage.setItem(
       "aidrin_form_" + activePanel,
@@ -1087,7 +2328,7 @@ async function workspaceSubmit(targetUrl) {
 
   // POST to the metric endpoint.
   // Return the promise so withSubmitGuard re-enables the button when it settles.
-  return fetch(targetUrl + "?return_type=json", {
+  return fetchWorkspaceDataset(targetUrl + "?return_type=json", {
     method: "POST",
     body: processedFormData,
   })
@@ -1101,6 +2342,9 @@ async function workspaceSubmit(targetUrl) {
     .then((data) => {
       // Store for download
       lastMetricResult = data;
+      if (targetUrl === "/variable-unit-validation") {
+        adoptValidatedVariableUnitMetadata(data);
+      }
 
       // Handle special error formats from some endpoints (feature relevance, correlation)
       if (data.trigger === "correlationError") {
@@ -1155,6 +2399,39 @@ function prettyResultTitle(key) {
   return RESULT_TITLE_OVERRIDES[key] || key;
 }
 
+function isVariableUnitResult(type) {
+  return (
+    String(type || "")
+      .trim()
+      .toLowerCase()
+      .replace(/[\s-]+/g, "_") === "variable_unit_validation"
+  );
+}
+
+function variableUnitResultsForDisplay(type, results) {
+  if (!isVariableUnitResult(type) || !isObject(results)) return results;
+  const displayResults = { ...results };
+  delete displayResults.$schema;
+  delete displayResults.format;
+  delete displayResults.version;
+  delete displayResults.unit_vocabulary;
+  if (isObject(results.dataset)) {
+    displayResults.dataset = { ...results.dataset };
+    delete displayResults.dataset.schema_fingerprint;
+  }
+  return displayResults;
+}
+
+function variableUnitErrorForDisplay(type, error) {
+  if (
+    isVariableUnitResult(type) &&
+    String(error).includes("schema fingerprint does not match")
+  ) {
+    return "Imported unit metadata does not match this dataset.";
+  }
+  return error;
+}
+
 function renderWorkspaceResults(data, options) {
   const skipLLM = options && options.skipLLM;
   const metrics = document.getElementById("metrics");
@@ -1169,12 +2446,13 @@ function renderWorkspaceResults(data, options) {
     if (results.is_async && results.task_id) continue;
 
     // Extract parts
+    const displayResults = variableUnitResultsForDisplay(type, results);
     const description = results.Description || "";
-    const error = results.Error || "";
+    const error = variableUnitErrorForDisplay(type, results.Error || "");
     const visualizations = [];
     const scores = {};
 
-    for (const [key, value] of Object.entries(results)) {
+    for (const [key, value] of Object.entries(displayResults)) {
       if (
         key === "Description" ||
         key === "Error" ||
@@ -1247,7 +2525,11 @@ function renderWorkspaceResults(data, options) {
         // Right: scores (height synced to plot via JS)
         if (hasScores) {
           html += `<div id="${pairId}-scores" class="overflow-auto" style="min-height: 400px; max-height: 500px;">`;
-          html += renderScoresSection(scores);
+          html +=
+            type === "Grouped Time Series" &&
+            scores.format === "aidrin.collection-assessment"
+              ? renderGroupedCollectionResults(scores)
+              : renderScoresSection(scores);
           html += `</div>`;
         }
 
@@ -1270,7 +2552,11 @@ function renderWorkspaceResults(data, options) {
       }
 
       // AI Explanation placeholder (filled async if LLM is configured)
-      if (window.AIDRIN_LLM_ENABLED && (hasViz || hasScores)) {
+      if (
+        window.AIDRIN_LLM_ENABLED &&
+        results.format !== "aidrin.collection-assessment" &&
+        (hasViz || hasScores)
+      ) {
         const llmId = "llm-" + pairId;
         html += `<div id="${llmId}" class="mt-3"></div>`;
         if (!skipLLM) {
@@ -1291,17 +2577,21 @@ function renderWorkspaceResults(data, options) {
         }
       }
 
-      // Raw JSON toggle
-      const rawJson = {};
-      for (const [k, v] of Object.entries(results)) {
-        if (!k.toLowerCase().includes("visualization")) rawJson[k] = v;
+      if (
+        type !== "Grouped Time Series" &&
+        results.format !== "aidrin.collection-assessment"
+      ) {
+        const rawJson = {};
+        for (const [k, v] of Object.entries(displayResults)) {
+          if (!k.toLowerCase().includes("visualization")) rawJson[k] = v;
+        }
+        html += `<details class="mt-4 border-t border-gray-200 dark:border-gray-700 pt-3">`;
+        html += `<summary class="cursor-pointer inline-flex items-center gap-1.5 text-xs font-medium text-gray-500 dark:text-gray-400 hover:text-gray-700 dark:hover:text-gray-300 transition-colors">`;
+        html += `<svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M10 20l4-16m4 4l4 4-4 4M6 16l-4-4 4-4"/></svg>`;
+        html += `View raw JSON</summary>`;
+        html += `<pre class="mt-2 p-4 bg-gray-50 dark:bg-gray-900 rounded-lg text-xs text-gray-700 dark:text-gray-300 overflow-auto" style="max-height: 300px; white-space: pre-wrap; word-break: break-word;">${escapeHtml(JSON.stringify(rawJson, null, 2))}</pre>`;
+        html += `</details>`;
       }
-      html += `<details class="mt-4 border-t border-gray-200 dark:border-gray-700 pt-3">`;
-      html += `<summary class="cursor-pointer inline-flex items-center gap-1.5 text-xs font-medium text-gray-500 dark:text-gray-400 hover:text-gray-700 dark:hover:text-gray-300 transition-colors">`;
-      html += `<svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M10 20l4-16m4 4l4 4-4 4M6 16l-4-4 4-4"/></svg>`;
-      html += `View raw JSON</summary>`;
-      html += `<pre class="mt-2 p-4 bg-gray-50 dark:bg-gray-900 rounded-lg text-xs text-gray-700 dark:text-gray-300 overflow-auto" style="max-height: 300px; white-space: pre-wrap; word-break: break-word;">${escapeHtml(JSON.stringify(rawJson, null, 2))}</pre>`;
-      html += `</details>`;
     }
 
     html += `</div>`; // close card
@@ -1404,18 +2694,516 @@ function renderFileReferenceMetadataTable(rows) {
   return html + `</tbody></table></div></div>`;
 }
 
+function variableUnitResultPresentation(status, hasMismatch) {
+  if (hasMismatch || ["invalid", "conflicting"].includes(status)) {
+    return {
+      row: "border-t border-red-300 bg-red-50 dark:border-red-700 dark:bg-red-900/20",
+      badge: "bg-red-100 text-red-800 dark:bg-red-900/40 dark:text-red-300",
+    };
+  }
+  if (["missing", "ambiguous"].includes(status)) {
+    return {
+      row: "border-t border-amber-300 bg-amber-50 dark:border-amber-700 dark:bg-amber-900/20",
+      badge:
+        "bg-amber-100 text-amber-800 dark:bg-amber-900/40 dark:text-amber-300",
+    };
+  }
+  if (["valid", "dimensionless"].includes(status)) {
+    return {
+      row: "border-t border-green-200 bg-green-50 dark:border-green-800 dark:bg-green-900/20",
+      badge:
+        "bg-green-100 text-green-800 dark:bg-green-900/40 dark:text-green-300",
+    };
+  }
+  return {
+    row: "border-t border-gray-200 dark:border-gray-700",
+    badge: "font-semibold text-gray-700 dark:text-gray-300",
+  };
+}
+
+function renderVariableUnitResultTable(rows) {
+  let html = `<div class="mb-4">`;
+  html += `<div class="mb-2 flex flex-wrap items-center justify-between gap-2">`;
+  html += `<h4 class="text-xs font-semibold uppercase tracking-wider text-gray-500 dark:text-gray-400">Variables (${rows.length})</h4>`;
+  html += `<label class="text-xs text-gray-600 dark:text-gray-300">Filter `;
+  html += `<select onchange="filterVariableUnitResults(this)" class="ml-1 rounded border border-gray-300 bg-white px-2 py-1 dark:border-gray-600 dark:bg-gray-800">`;
+  [
+    "all",
+    "missing",
+    "invalid",
+    "ambiguous",
+    "conflicting",
+    "mismatches",
+    "overrides",
+  ].forEach((status) => {
+    html += `<option value="${status}">${status === "all" ? "All" : status[0].toUpperCase() + status.slice(1)}</option>`;
+  });
+  html += `</select></label></div>`;
+  html += `<div class="overflow-x-auto rounded-lg border border-gray-200 dark:border-gray-700"><table class="w-full table-auto text-left text-xs text-gray-600 dark:text-gray-300">`;
+  html += `<thead class="bg-gray-50 uppercase text-gray-700 dark:bg-gray-700 dark:text-gray-300"><tr>`;
+  [
+    "Variable",
+    "Type",
+    "Observed",
+    "Resolution",
+    "Unit",
+    "Normalized unit",
+    "Dimensionality",
+    "Finding",
+  ].forEach((heading) => {
+    html += `<th class="${heading === "Finding" ? "w-1/6 " : ""}px-2 py-2">${escapeHtml(heading)}</th>`;
+  });
+  html += `</tr></thead><tbody>`;
+  rows.forEach((row) => {
+    const finding = row.finding || {};
+    const resolution = row.resolution || {};
+    const status = String(finding.status || "");
+    const warnings = Array.isArray(finding.warnings) ? finding.warnings : [];
+    const mismatches = Array.isArray(finding.override_mismatches)
+      ? finding.override_mismatches
+      : [];
+    const hasOverride =
+      resolution.source === "user" && (row.observed || []).length > 0;
+    const hasMismatch = mismatches.length > 0;
+    const observed = (row.observed || [])
+      .map((item) => `${item.unit} (${item.source})`)
+      .join(", ");
+    const presentation = variableUnitResultPresentation(status, hasMismatch);
+    html += `<tr data-variable-unit-result data-status="${escapeHtml(status)}" data-override="${hasOverride ? "true" : "false"}" data-mismatch="${hasMismatch ? "true" : "false"}" class="${presentation.row}">`;
+    const values = [
+      row.name,
+      row.dtype,
+      observed || "None",
+      resolution.kind || "unresolved",
+      resolution.unit || "—",
+      finding.normalized_unit || "—",
+      finding.dimensionality || "—",
+    ];
+    values.forEach((value) => {
+      const displayValue = formatValue(value);
+      html += `<td class="px-2 py-2 align-top"><span class="whitespace-nowrap" title="${escapeHtml(displayValue)}">${escapeHtml(displayValue)}</span></td>`;
+    });
+    if (hasMismatch) {
+      const mismatchMessage = mismatches
+        .map((mismatch) => mismatch.message)
+        .filter(Boolean)
+        .join(" ");
+      html += `<td class="w-1/6 px-2 py-2 align-top"><div class="max-w-48 whitespace-normal"><span class="mr-1 inline-flex rounded px-1.5 py-0.5 font-semibold ${presentation.badge}">Unit mismatch</span><span class="break-words">${escapeHtml(mismatchMessage)}</span></div></td>`;
+    } else {
+      const findingText = [finding.message, ...warnings]
+        .filter(Boolean)
+        .join(" ");
+      const statusLabel = (status || "unknown").replaceAll("_", " ");
+      html += `<td class="w-1/6 px-2 py-2 align-top"><div class="max-w-48 whitespace-normal"><span class="mr-1 inline-flex rounded px-1.5 py-0.5 capitalize ${presentation.badge}">${escapeHtml(statusLabel)}</span><span class="break-words">${escapeHtml(formatValue(findingText))}</span></div></td>`;
+    }
+    html += `</tr>`;
+  });
+  return html + `</tbody></table></div></div>`;
+}
+
+function filterVariableUnitResults(select) {
+  const filter = select?.value || "all";
+  const container = select?.closest(".mb-4");
+  container?.querySelectorAll("[data-variable-unit-result]").forEach((row) => {
+    const visible =
+      filter === "all" ||
+      (filter === "overrides" && row.dataset.override === "true") ||
+      (filter === "mismatches" && row.dataset.mismatch === "true") ||
+      row.dataset.status === filter;
+    row.classList.toggle("hidden", !visible);
+  });
+}
+
+function resultScoreName(groupName, itemName) {
+  if (groupName !== "counts") return itemName;
+  return (
+    {
+      conflicting: "Unresolved conflicts",
+      unit_mismatches: "Override mismatches",
+    }[itemName] || itemName
+  );
+}
+
+// Flattens a nested metric dict into {"outer / inner": value} so before/after
+// dicts with matching shapes can be compared row-by-row in one table.
+function flattenMetricDict(obj, prefix) {
+  const result = {};
+  for (const [k, v] of Object.entries(obj || {})) {
+    const label = prefix ? `${prefix} | ${k}` : k;
+    if (isObject(v) && Object.keys(v).length > 0) {
+      Object.assign(result, flattenMetricDict(v, label));
+    } else {
+      result[label] = v;
+    }
+  }
+  return result;
+}
+
+// Renders the custom-metric remedy "before" and "after" dicts as a single
+// Metric | Before | After comparison table instead of two stacked sections.
+function renderBeforeAfterTable(before, after) {
+  const beforeFlat = flattenMetricDict(before);
+  const afterFlat = flattenMetricDict(after);
+
+  const keys = [];
+  const seen = new Set();
+  for (const k of [...Object.keys(beforeFlat), ...Object.keys(afterFlat)]) {
+    if (!seen.has(k)) {
+      seen.add(k);
+      keys.push(k);
+    }
+  }
+
+  let html = `<div class="mb-4">`;
+  html += `<h4 class="text-xs font-semibold mb-2 uppercase tracking-wider text-gray-500 dark:text-gray-400">Before / After Remedy</h4>`;
+  html += `<div class="relative overflow-x-auto rounded-lg shadow-sm">`;
+  html += `<table class="w-full text-sm text-left text-gray-500 dark:text-gray-400">`;
+  html += `<thead class="text-xs text-gray-700 uppercase bg-gray-50 dark:bg-gray-700 dark:text-gray-400"><tr>`;
+  html += `<th scope="col" class="px-4 py-2.5">Metric</th>`;
+  html += `<th scope="col" class="px-4 py-2.5 text-right">Before</th>`;
+  html += `<th scope="col" class="px-4 py-2.5 text-right">After</th>`;
+  html += `</tr></thead><tbody>`;
+  keys.forEach((key, idx) => {
+    const stripe =
+      idx % 2 === 0
+        ? "bg-white dark:bg-gray-800"
+        : "bg-gray-50 dark:bg-gray-700/50";
+    const hasBefore = Object.prototype.hasOwnProperty.call(beforeFlat, key);
+    const hasAfter = Object.prototype.hasOwnProperty.call(afterFlat, key);
+    const changed = hasBefore && hasAfter && beforeFlat[key] !== afterFlat[key];
+    html += `<tr class="${stripe} border-b dark:border-gray-700">`;
+    html += `<td class="px-4 py-2 font-medium text-gray-900 dark:text-white whitespace-nowrap">${escapeHtml(key)}</td>`;
+    html += `<td class="px-4 py-2 text-right font-mono text-xs">${hasBefore ? escapeHtml(formatValue(beforeFlat[key])) : "—"}</td>`;
+    html += `<td class="px-4 py-2 text-right font-mono text-xs${changed ? " text-green-600 dark:text-green-400 font-semibold" : ""}">${hasAfter ? escapeHtml(formatValue(afterFlat[key])) : "—"}</td>`;
+    html += `</tr>`;
+  });
+  html += `</tbody></table></div></div>`;
+  return html;
+}
+
+function formatGroupedTime(value, units = "") {
+  if (value == null) return "unavailable";
+  const display =
+    typeof value === "number" && !Number.isInteger(value)
+      ? Number(value.toPrecision(12))
+      : value;
+  return units ? `${display} ${units}` : String(display);
+}
+
+function groupedFindingSummary(counts) {
+  const labels = {
+    cadence_gap: ["timing gap", "timing gaps"],
+    cadence_short: ["short interval", "short intervals"],
+    duplicate_time: ["repeated timestamp", "repeated timestamps"],
+    out_of_order: ["backward time jump", "backward time jumps"],
+    missing_time: ["missing timestamp", "missing timestamps"],
+    invalid_time: ["invalid timestamp", "invalid timestamps"],
+    nonfinite_time: ["nonfinite timestamp", "nonfinite timestamps"],
+    mixed_timezone_awareness: [
+      "inconsistent time zone",
+      "inconsistent time zones",
+    ],
+    insufficient_valid_times: [
+      "series with too few valid timestamps",
+      "series with too few valid timestamps",
+    ],
+    count_mismatch: ["unexpected row count", "unexpected row counts"],
+    duration_mismatch: ["unexpected time span", "unexpected time spans"],
+    nonfinite_interval: ["unavailable interval", "unavailable intervals"],
+    nonfinite_duration: ["unavailable time span", "unavailable time spans"],
+    missing_group_key: [
+      "row without a series identifier",
+      "rows without series identifiers",
+    ],
+  };
+  return Object.entries(counts || {})
+    .filter(([, count]) => count > 0)
+    .map(([kind, count]) => {
+      const words = Object.hasOwn(labels, kind)
+        ? labels[kind]
+        : ["finding", "findings"];
+      return `${count} ${words[count === 1 ? 0 : 1]}`;
+    })
+    .join(", ");
+}
+
+function describeGroupedFinding(finding, units) {
+  const row = (position) =>
+    Number.isSafeInteger(position)
+      ? `data row ${position + 1}`
+      : "the recorded row";
+  const at = row(finding.row_position);
+  const between = `${row(finding.from_row_position)} and ${row(finding.to_row_position)}`;
+  const time = finding.time ?? "unavailable";
+  const change = `from ${finding.from_time ?? "unavailable"} to ${finding.to_time ?? "unavailable"}`;
+  switch (finding.kind) {
+    case "cadence_gap": {
+      const missing = finding.estimated_missing_samples;
+      const estimate =
+        missing == null
+          ? ""
+          : ` The gap suggests ${missing} missing ${Number(missing) === 1 ? "sample" : "samples"}.`;
+      return `The time jumped ${change} between ${between}, an interval of ${formatGroupedTime(finding.delta, units)}.${estimate}`;
+    }
+    case "cadence_short":
+      return `The interval between ${between} was ${formatGroupedTime(finding.delta, units)}, shorter than expected.`;
+    case "duplicate_time":
+      return `The timestamp ${time} at ${at} repeats the timestamp at ${row(finding.first_row_position)}.`;
+    case "out_of_order":
+      return `The timestamp went backward ${change} between ${between}.`;
+    case "missing_time":
+      return `A timestamp is missing at ${at}.`;
+    case "invalid_time":
+      return `The timestamp at ${at} could not be read in the selected format.`;
+    case "nonfinite_time":
+      return `The timestamp at ${at} is infinite.`;
+    case "mixed_timezone_awareness":
+      return `This series mixes timestamps with and without time zones. Check ${at}.`;
+    case "insufficient_valid_times":
+      return "At least two valid timestamps are needed to check sample spacing.";
+    case "count_mismatch":
+      return `Expected ${finding.expected} rows and found ${finding.observed}.`;
+    case "duration_mismatch":
+      return `Expected a time span of ${formatGroupedTime(finding.expected, units)}. The observed span was ${formatGroupedTime(finding.observed, units)}.`;
+    case "nonfinite_interval":
+      return `The interval between ${between} could not be represented.`;
+    case "nonfinite_duration":
+      return "The time span could not be represented.";
+    default:
+      return `${groupedFindingSummary({ [finding.kind]: 1 })}. Use Download JSON for the recorded details.`;
+  }
+}
+
+function renderGroupedResultNotes(parameters, stacked = false) {
+  const rows = stacked
+    ? "Data row numbers start at 1 in the stacked table."
+    : "Data row numbers start at 1 in each input table.";
+  const span =
+    parameters.expected_count == null && parameters.expected_duration == null
+      ? " A shorter series can pass when its spacing is regular. An expected row count or time span is needed to check length."
+      : "";
+  return `<p class="mt-3 text-xs text-gray-600 dark:text-gray-400">${rows} Downloaded JSON positions start at 0.${span}</p>`;
+}
+
+function groupedTimeSeriesRows(result, file = "", sourceNames) {
+  const parameters = result.parameters || {};
+  const units =
+    parameters.time_kind === "datetime"
+      ? "s"
+      : parameters.time_kind === "numeric"
+        ? "column units"
+        : "";
+  return (result.groups || []).map((group) => {
+    const { __aidrin_source_id: sourceId, ...keys } = group.group;
+    const series = Object.entries(keys)
+      .map(
+        ([column, value]) =>
+          `${column}: ${value?.integer ? `${value.integer} (integer)` : value}`,
+      )
+      .join(" · ");
+    return {
+      file: file || sourceNames?.get(sourceId),
+      series,
+      group,
+      units,
+      parameters,
+    };
+  });
+}
+
+function renderGroupedSkippedRows(result, label = "") {
+  const count = result.summary?.unassigned_rows;
+  if (!count) return "";
+  const positions = result.unassigned_row_positions || [];
+  const rows = positions
+    .slice(0, 5)
+    .map((position) => position + 1)
+    .join(", ");
+  const partial = result.unassigned_rows_truncated || positions.length > 5;
+  const details = rows
+    ? ` Data rows ${rows}${partial ? " (partial list)" : ""}.`
+    : "";
+  const skipped = `${count} ${count === 1 ? "row was" : "rows were"} skipped due to missing series identifiers.${details}`;
+  return `<p class="mt-2 text-sm">${escapeHtml(label ? `${label} · ${skipped}` : skipped)}</p>`;
+}
+
+function renderGroupedSeriesResult(group, units) {
+  const findings = groupedFindingSummary(group.finding_counts);
+  if (!findings) {
+    const intervals = group.evaluated_adjacent_intervals;
+    const matched =
+      intervals === 1
+        ? "The checked interval matched."
+        : intervals === 2
+          ? "Both checked intervals matched."
+          : intervals > 2
+            ? `All ${intervals} checked intervals matched.`
+            : "";
+    return `<strong class="font-medium">No timing findings.</strong> ${matched}`;
+  }
+
+  const details = group.findings || [];
+  let html = `<strong class="font-medium">${escapeHtml(findings)}.</strong>`;
+  if (details.length)
+    html += ` ${escapeHtml(describeGroupedFinding(details[0], units))}`;
+  if (details.length > 1) {
+    html += `<details class="mt-1"><summary class="cursor-pointer text-sm">More finding details (${details.length - 1})</summary><ul class="mt-1 list-disc space-y-1 pl-5">`;
+    for (const finding of details.slice(1))
+      html += `<li>${escapeHtml(describeGroupedFinding(finding, units))}</li>`;
+    html += "</ul></details>";
+  }
+  if (group.findings_truncated) {
+    html += `<p class="mt-1 text-xs">The detail limit applies here. Finding counts cover all rows.</p>`;
+  }
+  return html;
+}
+
+function renderGroupedTimeSeriesTable(
+  rows,
+  labelHeading = "Series",
+  scope = "",
+) {
+  const { parameters = {}, units = "" } = rows[0] || {};
+  const sharedUnits = rows.every((row) => row.units === units);
+  const spanUnits =
+    sharedUnits && units
+      ? units === "s"
+        ? "seconds"
+        : "time column units"
+      : "";
+  const context = scope ? [scope] : [];
+  if (parameters.timestamp_column)
+    context.push(`Time column ${parameters.timestamp_column}`);
+  if (parameters.expected_cadence != null)
+    context.push(
+      `Expected spacing ${formatGroupedTime(parameters.expected_cadence, sharedUnits ? units : "")}`,
+    );
+  if (!sharedUnits) context.push("Units vary by series");
+  let html = context.length
+    ? `<p class="mb-2 text-sm">${escapeHtml(context.join(" · "))}</p>`
+    : "";
+  if (!rows.length)
+    return `${html}<p class="mb-2 text-sm">No series to check.</p>`;
+  html += `<div class="overflow-x-auto rounded-lg border border-gray-200 dark:border-gray-700"><table class="w-full text-left text-sm text-gray-700 dark:text-gray-300">
+    <caption class="sr-only">Grouped Time Series results by series</caption>
+    <thead class="bg-gray-50 text-xs font-medium text-gray-700 dark:bg-gray-700 dark:text-gray-300"><tr>
+      <th scope="col" class="px-3 py-2.5">${escapeHtml(labelHeading)}</th>
+      <th scope="col" class="whitespace-nowrap px-3 py-2.5 text-right">Rows<br>checked</th>
+      <th scope="col" class="whitespace-nowrap px-3 py-2.5 text-right">Valid<br>timestamps</th>
+      <th scope="col" class="whitespace-nowrap px-3 py-2.5 text-right">Observed span${spanUnits ? `<br><span class="font-normal">(${spanUnits})</span>` : ""}</th>
+      <th scope="col" class="px-3 py-2.5">Result</th>
+    </tr></thead><tbody>`;
+  for (const row of rows) {
+    const { file, series, group, units } = row;
+    html += `<tr class="border-t border-gray-200 align-top even:bg-gray-50 dark:border-gray-700 dark:even:bg-gray-700/30">
+      <th scope="row" class="break-words px-3 py-2.5 font-medium">${escapeHtml(file || series || "Whole file")}`;
+    if (file && series)
+      html += `<span class="mt-1 block text-xs font-normal">${escapeHtml(series)}</span>`;
+    html += `</th>
+      <td class="px-3 py-2.5 text-right tabular-nums">${escapeHtml(group.row_count)}</td>
+      <td class="px-3 py-2.5 text-right tabular-nums">${escapeHtml(group.valid_time_count)}</td>
+      <td class="whitespace-nowrap px-3 py-2.5 text-right tabular-nums">${escapeHtml(formatGroupedTime(group.observed_duration, sharedUnits ? "" : units))}</td>
+      <td class="min-w-[16rem] break-words px-3 py-2.5">${renderGroupedSeriesResult(group, units)}</td></tr>`;
+  }
+  return `${html}</tbody></table></div>`;
+}
+
+function renderGroupedTimeSeriesResults(result) {
+  return (
+    renderGroupedTimeSeriesTable(groupedTimeSeriesRows(result)) +
+    renderGroupedSkippedRows(result) +
+    renderGroupedResultNotes(result.parameters || {})
+  );
+}
+
+function renderGroupedCollectionResults(result) {
+  const stacked = result.mode === "stacked";
+  const mode = stacked ? "Stacked rows" : "Independent";
+  const selection = result.selection || [];
+  const counts = new Map();
+  for (const { name } of selection)
+    counts.set(name, (counts.get(name) || 0) + 1);
+  const names = new Map(
+    selection.map(({ id, name }, index) => [
+      id,
+      counts.get(name) > 1 ? `${name} (file ${index + 1})` : name,
+    ]),
+  );
+  const rows = [];
+  let notes = "";
+  let parameters;
+  for (const dataset of result.datasets || []) {
+    const sources = dataset.sources.map(
+      (source) => names.get(source.id) || source.name,
+    );
+    const label = stacked ? "Stacked dataset" : sources.join(", ");
+    if (stacked && dataset.sources.length) {
+      notes += `<details class="mt-3 text-xs"><summary class="cursor-pointer">Source rows in stack order</summary><ol class="list-decimal pl-5">`;
+      for (const [index, source] of dataset.sources.entries()) {
+        notes += `<li>${escapeHtml(sources[index])} · ${escapeHtml(source.row_count)} rows starting at data row ${escapeHtml(source.start_row + 1)}</li>`;
+      }
+      notes += "</ol></details>";
+    }
+    for (const message of Object.values(dataset.errors || {})) {
+      notes += `<p class="mt-2 text-sm text-red-700 dark:text-red-400" role="alert">${escapeHtml(`${label} · ${message}`)}</p>`;
+    }
+    const audit = dataset.metrics?.grouped_time_series;
+    if (audit) {
+      parameters = audit.parameters;
+      for (const row of groupedTimeSeriesRows(
+        audit,
+        stacked ? "" : label,
+        names,
+      ))
+        rows.push(row);
+      notes += renderGroupedSkippedRows(audit, label);
+      if (!audit.groups.length && !audit.summary?.unassigned_rows) {
+        notes += `<p class="mt-2 text-sm">${escapeHtml(label)} · No series to check.</p>`;
+      }
+    }
+  }
+  const heading = rows.some((row) => row.file)
+    ? rows.some((row) => row.series)
+      ? "File / series"
+      : "File"
+    : "Series";
+  const fileCount = result.summary.selected_files;
+  const scope = `${mode} · ${fileCount} ${fileCount === 1 ? "file" : "files"}`;
+  let html = renderGroupedTimeSeriesTable(rows, heading, scope) + notes;
+  if (parameters) html += renderGroupedResultNotes(parameters, stacked);
+  return html;
+}
+
 /**
  * Render scores section. Detects structure and picks the best layout:
  * - Flat dict of {key: primitive} → compact key-value table
  * - Nested dict → collapsible tree with indented sections
  * - Array → numbered list
  * - Scalar → inline value
+ * - Sibling "before"/"after" dicts (custom-metric remedy comparison) → one
+ *   side-by-side comparison table instead of two stacked sections
  */
 function renderScoresSection(scores, depth) {
+  if (scores.format === "aidrin.collection-assessment")
+    return renderWorkspaceCollection(scores);
+  if (scores.format === "aidrin.grouped-time-series")
+    return renderGroupedTimeSeriesResults(scores);
   depth = depth || 0;
   let html = "";
 
+  const hasBeforeAfter =
+    isObject(scores.before) &&
+    isObject(scores.after) &&
+    Object.keys(scores.before).length > 0;
+
   for (const [key, value] of Object.entries(scores)) {
+    if (hasBeforeAfter && key === "before") {
+      html += renderBeforeAfterTable(scores.before, scores.after);
+      continue;
+    }
+    if (hasBeforeAfter && key === "after") {
+      continue; // merged into the before/after table above
+    }
     // Flat dict of {feature: number} → Flowbite striped table
     if (isObject(value) && isFlatDict(value) && Object.keys(value).length > 0) {
       const count = Object.keys(value).length;
@@ -1431,12 +3219,18 @@ function renderScoresSection(scores, depth) {
       html += `</tr></thead><tbody>`;
       let rowIdx = 0;
       for (const [k, v] of Object.entries(value)) {
-        const stripe =
-          rowIdx % 2 === 0
-            ? "bg-white dark:bg-gray-800"
-            : "bg-gray-50 dark:bg-gray-700/50";
-        html += `<tr class="${stripe} border-b dark:border-gray-700">`;
-        html += `<td class="px-4 py-2 font-medium text-gray-900 dark:text-white whitespace-nowrap">${escapeHtml(k)}</td>`;
+        const needsAttention =
+          key === "counts" &&
+          ["conflicting", "unit_mismatches"].includes(k) &&
+          Number(v) > 0;
+        const rowClasses = needsAttention
+          ? "border-b border-red-300 bg-red-50 text-red-900 dark:border-red-700 dark:bg-red-900/20 dark:text-red-200"
+          : `${rowIdx % 2 === 0 ? "bg-white dark:bg-gray-800" : "bg-gray-50 dark:bg-gray-700/50"} border-b dark:border-gray-700`;
+        const labelClasses = needsAttention
+          ? ""
+          : "text-gray-900 dark:text-white";
+        html += `<tr class="${rowClasses}">`;
+        html += `<td class="px-4 py-2 font-medium whitespace-nowrap ${labelClasses}">${escapeHtml(resultScoreName(key, k))}</td>`;
         html += `<td class="px-4 py-2 text-right font-mono text-xs">${escapeHtml(formatValue(v))}</td>`;
         html += `</tr>`;
         rowIdx++;
@@ -1478,7 +3272,9 @@ function renderScoresSection(scores, depth) {
       }
     }
     // Array
-    else if (key === "Invalid references" && Array.isArray(value)) {
+    else if (key === "variables" && Array.isArray(value)) {
+      html += renderVariableUnitResultTable(value);
+    } else if (key === "Invalid references" && Array.isArray(value)) {
       html += renderFileReferenceInvalidTable(value);
     } else if (key === "File metadata" && Array.isArray(value)) {
       html += renderFileReferenceMetadataTable(value);
@@ -1528,14 +3324,18 @@ function renderScoresSection(scores, depth) {
 
 // ==================== Globus Compute ====================
 
-/** Switch between Upload, Globus, and CLI tabs on the landing page. */
+/** Switch between Upload, Custom Loader, Globus, and CLI tabs on the landing page. */
 function switchUploadTab(tab) {
   const localPanel = document.getElementById("local-upload");
+  const customPanel = document.getElementById("custom-upload");
   const globusPanel = document.getElementById("globus-panel");
   const cliPanel = document.getElementById("cli-panel");
+  const fairPanel = document.getElementById("fair-tab-panel");
   const tabLocal = document.getElementById("tab-local");
+  const tabCustom = document.getElementById("tab-custom");
   const tabGlobus = document.getElementById("tab-globus");
   const tabCli = document.getElementById("tab-cli");
+  const tabFair = document.getElementById("tab-fair");
 
   if (!localPanel) {
     console.error("switchUploadTab: localPanel not found");
@@ -1551,19 +3351,34 @@ function switchUploadTab(tab) {
 
   // Hide all panels and deactivate all tabs
   localPanel.classList.add("hidden");
+  if (customPanel) customPanel.classList.add("hidden");
   if (globusPanel) globusPanel.classList.add("hidden");
   if (cliPanel) cliPanel.classList.add("hidden");
+  if (fairPanel) fairPanel.classList.add("hidden");
   if (tabLocal) tabLocal.className = `${base} ${inactiveClass}`;
+  if (tabCustom) tabCustom.className = `${base} ${inactiveClass}`;
   if (tabGlobus) tabGlobus.className = `${base} ${inactiveClass}`;
   if (tabCli) tabCli.className = `${base} ${inactiveClass}`;
+  if (tabFair) tabFair.className = `${base} ${inactiveClass}`;
 
   // Activate the selected tab and panel
-  if (tab === "globus" && globusPanel) {
+  if (tab === "custom" && customPanel) {
+    customPanel.classList.remove("hidden");
+    initCustomLoaderEditor();
+    customLoaderEditor?.refresh();
+    if (tabCustom) tabCustom.className = `${base} ${activeClass}`;
+  } else if (tab === "globus" && globusPanel) {
     globusPanel.classList.remove("hidden");
     if (tabGlobus) tabGlobus.className = `${base} ${activeClass}`;
   } else if (tab === "cli" && cliPanel) {
     cliPanel.classList.remove("hidden");
     if (tabCli) tabCli.className = `${base} ${activeClass}`;
+  } else if (tab === "fair" && fairPanel) {
+    fairPanel.classList.remove("hidden");
+    document
+      .getElementById("panel-fair-assessment")
+      ?.classList.remove("hidden");
+    if (tabFair) tabFair.className = `${base} ${activeClass}`;
   } else {
     localPanel.classList.remove("hidden");
     if (tabLocal) tabLocal.className = `${base} ${activeClass}`;
@@ -1581,7 +3396,7 @@ function fetchGlobusSummary() {
 
   _beginServerProcessing();
 
-  fetch("/globus/submit", {
+  fetchWorkspaceDataset("/globus/submit", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
@@ -1710,11 +3525,17 @@ function renderGlobusSummary(data) {
   }
 
   // Render histograms if available
-  if (data.histograms && typeof renderWorkspaceHistograms === "function") {
+  if (data.histograms && typeof renderWorkspaceHistogramsInto === "function") {
     var wh = document.getElementById("workspace-histograms");
     if (wh) {
       wh.style.display = "block";
-      renderWorkspaceHistograms(data.histograms);
+      renderWorkspaceHistogramsInto(
+        data.histograms,
+        null,
+        false,
+        null,
+        data.histogram_bars,
+      );
     }
   }
 
@@ -1724,6 +3545,7 @@ function renderGlobusSummary(data) {
   }
 
   _unlockGlobusSidebar();
+  maybeShowIntentModal();
 }
 
 function _unlockGlobusSidebar() {
@@ -1741,14 +3563,14 @@ function pollGlobusSummary(taskId) {
 
   const poll = () => {
     attempts++;
-    fetch(`/globus/check-task/${taskId}`)
+    fetchWorkspaceDataset(`/globus/check-task/${taskId}`)
       .then((r) => r.json())
       .then((response) => {
         if (response.status === "completed" && response.result) {
           renderGlobusSummary(response.result);
           _endServerProcessing();
           // Cache the result so page reloads don't re-fetch
-          fetch("/globus/cache-summary", {
+          fetchWorkspaceDataset("/globus/cache-summary", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify(response.result),
@@ -1776,6 +3598,7 @@ function pollGlobusSummary(taskId) {
 
 /** Disconnect from Globus — clear tokens. */
 function disconnectGlobus() {
+  clearGlobusDiscoveryCache();
   fetch("/globus/disconnect", { method: "POST" })
     .then(() => window.location.reload())
     .catch((err) => console.error("Globus disconnect error:", err));
@@ -1783,6 +3606,7 @@ function disconnectGlobus() {
 
 /** Load a remote dataset via Globus Compute. */
 function loadGlobusDataset() {
+  clearGlobusDiscoveryCache();
   const endpointId = document
     .getElementById("globus-endpoint-id")
     ?.value?.trim();
@@ -1853,7 +3677,7 @@ function _submitGlobusDataset(endpointId, filePath, fileName, fileType) {
   if (typeof showToast === "function")
     showToast("Connecting to remote endpoint...", "info");
 
-  fetch("/globus/submit", {
+  fetchWorkspaceDataset("/globus/submit", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
@@ -1947,7 +3771,7 @@ function _setSubmitButtonsDisabled(disabled) {
     });
 }
 
-/** Disable or enable Clear session buttons in the top bar and mobile file chip. */
+/** Disable or enable the New session action in the top bar. */
 function _setClearSessionButtonsDisabled(disabled) {
   document.querySelectorAll('button[onclick="clearFile()"]').forEach((btn) => {
     btn.disabled = disabled;
@@ -1966,13 +3790,7 @@ function _setClearSessionButtonsDisabled(disabled) {
         "pointer-events-none",
       );
       btn.removeAttribute("aria-disabled");
-      if (btn.getAttribute("aria-label") === "Clear uploaded file") {
-        btn.title = "Clear file";
-      } else if (btn.getAttribute("aria-label") === "New session") {
-        btn.title = "Clear session and start over";
-      } else {
-        btn.removeAttribute("title");
-      }
+      btn.title = "Clear session and start over";
     }
   });
 }
@@ -2025,7 +3843,7 @@ function submitGlobusMetric(metricName, params, displayName) {
   const resultsSection = document.getElementById("results-section");
   if (resultsSection) resultsSection.style.display = "block";
 
-  fetch("/globus/submit", {
+  fetchWorkspaceDataset("/globus/submit", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
@@ -2076,6 +3894,9 @@ function initCustomOutlierEditor() {
   if (saveButton) {
     saveButton.addEventListener("click", downloadCustomOutlierRules);
   }
+  document
+    .getElementById("custom-outlier-edit-file")
+    ?.addEventListener("click", importCustomOutlierRulesIntoBuilder);
   const checkbox = document.getElementById("toggleButton_custom_outliers");
   document
     .querySelectorAll('input[name="custom_outlier_rule_source"]')
@@ -2143,44 +3964,58 @@ function loadCustomOutlierTargets() {
   if (window.AIDRIN_GLOBUS_MODE) {
     return loadGlobusCustomOutlierTargets(message);
   }
-  return fetch("/custom-outlier-targets", { method: "POST" })
-    .then((r) => r.json())
-    .then((data) => {
-      if (data.success) {
-        customOutlierTargets = data.targets || [];
-        updateCustomOutlierTargetOptions();
-        if (message) message.classList.add("hidden");
-      } else if (message) {
-        message.textContent = data.message || "Unable to load targets.";
-        message.classList.remove("hidden");
-      }
+  return fetchWorkspaceDataset("/custom-outlier-targets", { method: "POST" })
+    .then((response) =>
+      response.json().then((data) => ({ ok: response.ok, data })),
+    )
+    .then(({ ok, data }) => {
+      if (!ok || !data.success)
+        throw new Error(data.message || "Unable to load targets.");
+      customOutlierTargets = data.targets || [];
+      updateCustomOutlierTargetOptions();
+      if (message) message.classList.add("hidden");
+      return true;
     })
     .catch((err) => {
+      customOutlierTargets = [];
       if (message) {
         message.textContent = "Unable to load targets: " + err.message;
         message.classList.remove("hidden");
       }
+      return false;
     });
 }
 
-function loadGlobusCustomOutlierTargets(message) {
+function globusDiscoveryKey() {
+  return JSON.stringify([
+    window.AIDRIN_GLOBUS_ENDPOINT || "",
+    window.AIDRIN_GLOBUS_FILE_PATH || "",
+    window.AIDRIN_GLOBUS_FILE_TYPE || "",
+  ]);
+}
+
+function clearGlobusDiscoveryCache() {
+  globusDiscoveryCache.clear();
+}
+
+function loadGlobusTargetDiscovery() {
   const endpointId = window.AIDRIN_GLOBUS_ENDPOINT || "";
   const filePath = window.AIDRIN_GLOBUS_FILE_PATH || "";
   const fileName = window.AIDRIN_GLOBUS_FILE_NAME || "";
   const fileType = window.AIDRIN_GLOBUS_FILE_TYPE || "";
   if (!endpointId || !filePath) {
-    if (message) {
-      message.textContent =
-        "Remote target discovery requires a loaded Globus file.";
-      message.classList.remove("hidden");
-    }
-    return Promise.resolve();
+    return Promise.reject(
+      new Error("Remote target discovery requires a loaded Globus file."),
+    );
   }
-  if (message) {
-    message.textContent = "Loading remote targets...";
-    message.classList.remove("hidden");
-  }
-  return fetch("/globus/submit", {
+
+  const key = globusDiscoveryKey();
+  const cached = globusDiscoveryCache.get(key);
+  if (cached && Date.now() < cached.expiresAt) return cached.promise;
+  if (cached) globusDiscoveryCache.delete(key);
+
+  const entry = { expiresAt: Infinity, promise: null };
+  entry.promise = fetchWorkspaceDataset("/globus/submit", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
@@ -2192,29 +4027,57 @@ function loadGlobusCustomOutlierTargets(message) {
       params: {},
     }),
   })
-    .then((r) => r.json())
-    .then((data) => {
-      if (data.error) throw new Error(data.error);
+    .then((response) =>
+      response.json().then((data) => ({ ok: response.ok, data })),
+    )
+    .then(({ ok, data }) => {
+      if (!ok || data.error)
+        throw new Error(data.error || "Remote target discovery was rejected.");
+      entry.expiresAt = Number(data.negotiation_expires_at || 0) * 1000;
       if (!data.task_id) return data.result || data;
       return pollGlobusCustomOutlierTargets(data.task_id);
     })
     .then((result) => {
-      if (result && result.success) {
-        customOutlierTargets = result.targets || [];
-        updateCustomOutlierTargetOptions();
-        if (message) message.classList.add("hidden");
-      } else if (message) {
-        message.textContent =
-          (result && (result.message || result.error)) ||
-          "Remote target discovery failed.";
-        message.classList.remove("hidden");
+      if (!result?.success || Date.now() >= entry.expiresAt) {
+        globusDiscoveryCache.delete(key);
       }
+      return result;
     })
     .catch((err) => {
+      globusDiscoveryCache.delete(key);
+      throw err;
+    });
+  globusDiscoveryCache.set(key, entry);
+  return entry.promise;
+}
+
+function loadGlobusCustomOutlierTargets(message) {
+  if (message) {
+    message.textContent = "Loading remote targets...";
+    message.classList.remove("hidden");
+  }
+  return loadGlobusTargetDiscovery()
+    .then((result) => {
+      if (!result?.success) {
+        clearGlobusDiscoveryCache();
+        throw new Error(
+          result?.message || result?.error || "Remote target discovery failed.",
+        );
+      }
+      customOutlierTargets = result.targets || [];
+      setVariableUnitCatalog(result.unit_catalog || []);
+      setVariableUnitMetadata(result.unit_metadata);
+      updateCustomOutlierTargetOptions();
+      if (message) message.classList.add("hidden");
+      return true;
+    })
+    .catch((err) => {
+      customOutlierTargets = [];
       if (message) {
         message.textContent = "Remote target discovery failed: " + err.message;
         message.classList.remove("hidden");
       }
+      return false;
     });
 }
 
@@ -2223,10 +4086,11 @@ function pollGlobusCustomOutlierTargets(taskId) {
   return new Promise((resolve, reject) => {
     const poll = () => {
       attempts += 1;
-      fetch(`/globus/check-task/${taskId}`)
+      fetchWorkspaceDataset(`/globus/check-task/${taskId}`)
         .then((r) => r.json())
         .then((data) => {
           if (data.status === "completed") {
+            if (data.capability_invalidated) clearGlobusDiscoveryCache();
             resolve(data.result);
           } else if (data.status === "failed") {
             reject(new Error(data.error || "Task failed"));
@@ -2245,13 +4109,19 @@ function pollGlobusCustomOutlierTargets(taskId) {
 function addCustomOutlierRuleRow() {
   const list = document.getElementById("custom-outlier-rule-list");
   if (!list) return;
-  customOutlierRuleCounter += 1;
+  do {
+    customOutlierRuleCounter += 1;
+  } while (
+    Array.from(list.children).some(
+      (row) => row.dataset.ruleId === `custom-rule-${customOutlierRuleCounter}`,
+    )
+  );
   const row = document.createElement("div");
   row.className =
     "custom-outlier-rule relative rounded-lg border border-gray-200 dark:border-gray-700 p-2";
   row.dataset.ruleId = `custom-rule-${customOutlierRuleCounter}`;
   row.innerHTML = `
-    <div class="grid gap-2 pr-7 md:grid-cols-[minmax(9rem,0.6fr)_minmax(16rem,1.4fr)_auto]">
+    <div class="custom-outlier-rule-header grid gap-2 pr-7">
       <label class="text-xs font-medium text-gray-700 dark:text-gray-300">Rule name
         <input type="text" data-field="name" value="Rule ${customOutlierRuleCounter}"
                class="mt-1 w-full rounded-lg border border-gray-300 bg-white px-2 py-1 text-sm text-gray-900 dark:border-gray-600 dark:bg-gray-700 dark:text-white" />
@@ -2342,7 +4212,12 @@ function addCustomOutlierRuleRow() {
     .addEventListener("change", () => updateCustomOutlierRegexPreview(row));
   row
     .querySelector('[data-field="target"][data-target-picker]')
-    .addEventListener("target-picker-change", serializeCustomOutlierRules);
+    .addEventListener("target-picker-change", () => {
+      row
+        .querySelectorAll(".custom-outlier-condition")
+        .forEach(updateCustomOutlierComparisonControls);
+      serializeCustomOutlierRules();
+    });
   row.addEventListener("input", serializeCustomOutlierRules);
   row.addEventListener("change", serializeCustomOutlierRules);
 
@@ -2350,6 +4225,7 @@ function addCustomOutlierRuleRow() {
   updateCustomOutlierTargetOptions(row);
   updateCustomOutlierTargetMatch(row);
   serializeCustomOutlierRules();
+  return row;
 }
 
 function addCustomOutlierConditionRow(ruleRow) {
@@ -2359,15 +4235,16 @@ function addCustomOutlierConditionRow(ruleRow) {
   condition.className =
     "custom-outlier-condition rounded-md bg-white p-1.5 shadow-sm dark:bg-gray-800";
   condition.innerHTML = `
-    <div class="grid gap-2 md:grid-cols-[minmax(9rem,0.7fr)_1fr_auto]">
+    <div class="custom-outlier-condition-fields grid gap-2">
       <label class="text-xs font-medium text-gray-700 dark:text-gray-300">Type
         <select data-field="condition_type"
                 class="mt-1 w-full rounded-lg border border-gray-300 bg-white px-2 py-1 text-sm text-gray-900 dark:border-gray-600 dark:bg-gray-700 dark:text-white">
           <option value="range">Range</option>
           <option value="regex">Regex</option>
+          <option value="compare">Compare columns</option>
         </select>
       </label>
-      <div data-section="condition-range" class="grid gap-2 sm:grid-cols-4">
+      <div data-section="condition-range" class="custom-outlier-range-fields grid gap-2">
         <label class="text-xs font-medium text-gray-700 dark:text-gray-300">Min
           <input type="number" step="any" data-field="condition_min"
                  class="mt-1 w-full rounded-lg border border-gray-300 bg-white px-2 py-1 text-sm text-gray-900 dark:border-gray-600 dark:bg-gray-700 dark:text-white" />
@@ -2391,8 +4268,29 @@ function addCustomOutlierConditionRow(ruleRow) {
                  class="mt-1 w-full rounded-lg border border-gray-300 bg-white px-2 py-1 font-mono text-sm text-gray-900 dark:border-gray-600 dark:bg-gray-700 dark:text-white" />
         </label>
       </div>
+      <div data-section="condition-compare" class="hidden space-y-2">
+        <div class="custom-outlier-compare-fields grid gap-2">
+          <label class="text-xs font-medium text-gray-700 dark:text-gray-300">Target must be
+            <select data-field="condition_operator"
+                    class="mt-1 w-full rounded-lg border border-gray-300 bg-white px-2 py-1 text-sm text-gray-900 dark:border-gray-600 dark:bg-gray-700 dark:text-white">
+              <option value="&lt;=">≤ Less than or equal to</option>
+              <option value="&gt;=">≥ Greater than or equal to</option>
+              <option value="&lt;">&lt; Less than</option>
+              <option value="&gt;">&gt; Greater than</option>
+              <option value="==">= Equal to</option>
+              <option value="!=">≠ Not equal to</option>
+            </select>
+          </label>
+          <label class="text-xs font-medium text-gray-700 dark:text-gray-300">Comparison column
+            <select data-field="condition_other_target"
+                    class="mt-1 w-full rounded-lg border border-gray-300 bg-white px-2 py-1 text-sm text-gray-900 dark:border-gray-600 dark:bg-gray-700 dark:text-white"></select>
+          </label>
+        </div>
+        <p data-section="comparison-summary" role="status" aria-live="polite" class="text-xs text-gray-600 dark:text-gray-300"></p>
+        <p class="text-xs text-gray-500 dark:text-gray-400">Compare values on the same row, using compatible units. Numeric text is accepted; other non-numeric values are flagged. Missing values follow “Allow missing values”.</p>
+      </div>
       <button type="button" data-action="remove-condition"
-              class="self-end px-2.5 py-1 text-xs font-medium text-red-700 rounded-lg border border-red-200 hover:bg-red-50 dark:text-red-300 dark:border-red-800 dark:hover:bg-red-900/20">
+              class="justify-self-end self-end px-2.5 py-1 text-xs font-medium text-red-700 rounded-lg border border-red-200 hover:bg-red-50 dark:text-red-300 dark:border-red-800 dark:hover:bg-red-900/20">
         Remove
       </button>
     </div>`;
@@ -2409,6 +4307,10 @@ function addCustomOutlierConditionRow(ruleRow) {
       serializeCustomOutlierRules();
     });
   updateCustomOutlierConditionSections(condition);
+  condition.addEventListener("change", () =>
+    updateCustomOutlierComparisonControls(condition),
+  );
+  return condition;
 }
 
 function updateCustomOutlierTargetOptions(scope) {
@@ -2436,6 +4338,9 @@ function updateCustomOutlierTargetOptions(scope) {
   root
     .querySelectorAll(".custom-outlier-rule")
     .forEach(updateCustomOutlierRegexPreview);
+  root
+    .querySelectorAll(".custom-outlier-condition")
+    .forEach(updateCustomOutlierComparisonControls);
 }
 
 function updateCustomOutlierTargetMatch(row) {
@@ -2454,6 +4359,9 @@ function updateCustomOutlierTargetMatch(row) {
     .querySelector('[data-section="target-type"]')
     ?.classList.toggle("hidden", !isRegex || targetTypes.length <= 1);
   updateCustomOutlierRegexPreview(row);
+  row
+    .querySelectorAll(".custom-outlier-condition")
+    .forEach(updateCustomOutlierComparisonControls);
 }
 
 function updateCustomOutlierRegexPreview(row) {
@@ -2463,6 +4371,9 @@ function updateCustomOutlierRegexPreview(row) {
     customOutlierTargets,
     customOutlierRegexTargetType(row),
   );
+  row
+    .querySelectorAll(".custom-outlier-condition")
+    .forEach(updateCustomOutlierComparisonControls);
 }
 
 function customOutlierRegexTargetType(row) {
@@ -2487,12 +4398,11 @@ function serializeCustomOutlierRules() {
       targetMatch === "regex"
         ? row.querySelector('[data-field="target_regex"]')?.value.trim()
         : selectedTarget?.value;
-    if (!target) return;
     const id = row.dataset.ruleId || `custom-rule-${index + 1}`;
     const rule = {
       id,
       name: row.querySelector('[data-field="name"]')?.value || id,
-      target,
+      target: target || "",
       target_type:
         targetMatch === "regex"
           ? customOutlierRegexTargetType(row)
@@ -2510,9 +4420,9 @@ function serializeCustomOutlierRules() {
   return rules;
 }
 
-function downloadCustomOutlierRules() {
-  const rules = serializeCustomOutlierRules();
-  if (!validateCustomOutlierRuleSelection(rules)) return;
+async function downloadCustomOutlierRules() {
+  const rules = await resolveCustomOutlierRules();
+  if (!rules) return;
 
   const blob = new Blob([JSON.stringify(rules, null, 2)], {
     type: "application/json",
@@ -2605,8 +4515,24 @@ function validateCustomOutlierRulesFile(rules) {
     }
     const error = validateCustomOutlierCriteria(rule.criteria, ruleName);
     if (error) return error;
+    if (
+      String(rule.target_type).trim() !== "column" &&
+      customOutlierHasComparisons(rule.criteria)
+    ) {
+      return `${ruleName}: compare criteria support tabular columns only.`;
+    }
   }
   return null;
+}
+
+function customOutlierHasComparisons(criteria) {
+  const op = String(criteria.op || "")
+    .trim()
+    .toLowerCase();
+  if (op === "not") return customOutlierHasComparisons(criteria.condition);
+  if (op === "and" || op === "or")
+    return criteria.conditions.some(customOutlierHasComparisons);
+  return criteria.type === "compare";
 }
 
 async function resolveCustomOutlierRules() {
@@ -2634,6 +4560,234 @@ async function resolveCustomOutlierRules() {
   }
 }
 
+function customOutlierComparisonTargets(criteria) {
+  const op = String(criteria.op || "")
+    .trim()
+    .toLowerCase();
+  if (op === "not") return customOutlierComparisonTargets(criteria.condition);
+  if (op === "and" || op === "or")
+    return criteria.conditions.flatMap(customOutlierComparisonTargets);
+  return criteria.type === "compare" ? [criteria.other_target] : [];
+}
+
+function validateCustomOutlierBuilderTargets(rule) {
+  const name = rule.name || rule.id;
+  if (
+    rule.target_match !== "regex" &&
+    !customOutlierTargets.some(
+      (target) =>
+        target.name === rule.target && target.target_type === rule.target_type,
+    )
+  ) {
+    return `${name}: target ${rule.target} is not available in this file. Choose a target from the list.`;
+  }
+  const references = customOutlierComparisonTargets(rule.criteria);
+  if (references.length && rule.target_type !== "column")
+    return `${name}: compare conditions require tabular columns.`;
+  for (const reference of references) {
+    if (
+      !customOutlierTargets.some(
+        (target) =>
+          target.name === reference && target.target_type === "column",
+      )
+    ) {
+      return `${name}: comparison column ${reference} is not available in this file. Choose a column from the list.`;
+    }
+  }
+  return null;
+}
+
+function customOutlierBuilderPlan(rules) {
+  const error = validateCustomOutlierRulesFile(rules);
+  if (error) throw new Error(error);
+  const unsupported = (name) =>
+    new Error(
+      `${name}: this file uses nested groups or advanced fields that the simple builder cannot edit. Keep Select JSON file to run or save it unchanged.`,
+    );
+  const checkFields = (value, fields, name) => {
+    if (Object.keys(value).some((key) => !fields.includes(key)))
+      throw unsupported(name);
+  };
+  const leaf = (criteria, name) => {
+    const fields = {
+      range: ["type", "min", "max", "min_inclusive", "max_inclusive"],
+      regex: ["type", "pattern"],
+      compare: ["type", "operator", "other_target"],
+    }[criteria.type];
+    if (!fields) throw unsupported(name);
+    checkFields(criteria, fields, name);
+    if (criteria.type === "regex" && typeof criteria.pattern !== "string")
+      throw unsupported(name);
+    for (const field of ["min", "max"]) {
+      const value = criteria[field];
+      if (value == null || value === "") continue;
+      if (
+        !["number", "string"].includes(typeof value) ||
+        (typeof value === "string" &&
+          !/^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/.test(value.trim()))
+      )
+        throw unsupported(name);
+    }
+    for (const field of ["min_inclusive", "max_inclusive"]) {
+      if (field in criteria && typeof criteria[field] !== "boolean")
+        throw unsupported(name);
+    }
+    return criteria;
+  };
+  return rules.map((rule) => {
+    const name = rule.name || rule.id;
+    if (
+      typeof rule.id !== "string" ||
+      typeof rule.target !== "string" ||
+      ("name" in rule && typeof rule.name !== "string") ||
+      !["column", "hdf5_dataset"].includes(rule.target_type) ||
+      (String(rule.target_match || "exact")
+        .trim()
+        .toLowerCase() === "regex" &&
+        rule.target !== rule.target.trim()) ||
+      ("allow_missing" in rule && typeof rule.allow_missing !== "boolean")
+    )
+      throw unsupported(name);
+    checkFields(
+      rule,
+      [
+        "id",
+        "name",
+        "target",
+        "target_type",
+        "target_match",
+        "allow_missing",
+        "criteria",
+      ],
+      name,
+    );
+    const criteria = rule.criteria;
+    const op = String(criteria.op || "and")
+      .trim()
+      .toLowerCase();
+    let conditions;
+    if (!criteria.op) conditions = [leaf(criteria, name)];
+    else if (op === "not") {
+      checkFields(criteria, ["op", "condition"], name);
+      if (
+        String(criteria.condition.op || "")
+          .trim()
+          .toLowerCase() === "or"
+      ) {
+        checkFields(criteria.condition, ["op", "conditions"], name);
+        conditions = criteria.condition.conditions.map((condition) =>
+          leaf(condition, name),
+        );
+      } else conditions = [leaf(criteria.condition, name)];
+    } else {
+      checkFields(criteria, ["op", "conditions"], name);
+      conditions = criteria.conditions.map((condition) =>
+        leaf(condition, name),
+      );
+    }
+    return { rule, op, conditions };
+  });
+}
+
+async function importCustomOutlierRulesIntoBuilder() {
+  const file = document.getElementById("custom-outlier-rules-file")?.files?.[0];
+  if (!file)
+    return showCustomOutlierFileError("Choose a JSON rules file to edit.");
+  const button = document.getElementById("custom-outlier-edit-file");
+  if (button) button.disabled = true;
+  try {
+    const plan = customOutlierBuilderPlan(
+      parseCustomOutlierRulesJson(await file.text()),
+    );
+    if (!(await loadCustomOutlierTargets()))
+      throw new Error("Unable to load targets. Existing rules were kept.");
+    for (const { rule } of plan) {
+      const targetError = validateCustomOutlierBuilderTargets(rule);
+      if (targetError) throw new Error(targetError);
+    }
+    const list = document.getElementById("custom-outlier-rule-list");
+    list.replaceChildren();
+    for (const { rule, op, conditions } of plan) {
+      const row = addCustomOutlierRuleRow();
+      row.dataset.ruleId = String(rule.id).trim();
+      row.querySelector('[data-field="name"]').value = rule.name || rule.id;
+      row.querySelector('[data-field="allow_missing"]').checked = Boolean(
+        rule.allow_missing,
+      );
+      row.querySelector('[data-field="target_match"]').value = String(
+        rule.target_match || "exact",
+      )
+        .trim()
+        .toLowerCase();
+      row.querySelector('[data-field="target_regex"]').value = rule.target;
+      row.querySelector('[data-field="target_type"]').value = rule.target_type;
+      const picker = row.querySelector(
+        '[data-field="target"][data-target-picker]',
+      );
+      picker
+        .querySelectorAll("[data-target-picker-option-input]")
+        .forEach((input) => {
+          input.checked =
+            input.value === rule.target &&
+            input.dataset.targetType === rule.target_type;
+          setTargetPickerOptionSelected(
+            input.closest("[data-target-picker-option]"),
+            input.checked,
+          );
+        });
+      updateTargetPickerSummary(picker);
+      row.querySelector('[data-field="criteria_op"]').value = op;
+      row
+        .querySelector('[data-section="criteria-conditions"]')
+        .replaceChildren();
+      conditions.forEach((criteria) => {
+        const condition = addCustomOutlierConditionRow(row);
+        condition.querySelector('[data-field="condition_type"]').value =
+          criteria.type;
+        const values = {
+          min:
+            criteria.min == null || criteria.min === ""
+              ? ""
+              : Number(criteria.min),
+          max:
+            criteria.max == null || criteria.max === ""
+              ? ""
+              : Number(criteria.max),
+          pattern: criteria.pattern ?? ".*",
+          operator: criteria.operator ?? "<=",
+          other_target: criteria.other_target ?? "",
+        };
+        for (const [field, value] of Object.entries(values))
+          condition.querySelector(`[data-field="condition_${field}"]`).value =
+            value;
+        condition.querySelector(
+          '[data-field="condition_min_inclusive"]',
+        ).checked = criteria.min_inclusive !== false;
+        condition.querySelector(
+          '[data-field="condition_max_inclusive"]',
+        ).checked = criteria.max_inclusive !== false;
+        updateCustomOutlierConditionSections(condition);
+      });
+      updateCustomOutlierTargetMatch(row);
+    }
+    document.querySelector(
+      'input[name="custom_outlier_rule_source"][value="manual"]',
+    ).checked = true;
+    clearCustomOutlierResults();
+    clearCustomOutlierFileError();
+    updateCustomOutlierRuleSource();
+    serializeCustomOutlierRules();
+    const message = document.getElementById("custom-outlier-message");
+    message.textContent =
+      "Rules loaded. Edit the conditions, then save them to JSON or submit.";
+    message.classList.remove("hidden");
+  } catch (error) {
+    showCustomOutlierFileError(error.message);
+  } finally {
+    if (button) button.disabled = false;
+  }
+}
+
 function updateCustomOutlierConditionSections(condition) {
   const type = condition.querySelector('[data-field="condition_type"]')?.value;
   condition
@@ -2642,6 +4796,70 @@ function updateCustomOutlierConditionSections(condition) {
   condition
     .querySelector('[data-section="condition-regex"]')
     ?.classList.toggle("hidden", type !== "regex");
+  condition
+    .querySelector('[data-section="condition-compare"]')
+    ?.classList.toggle("hidden", type !== "compare");
+  updateCustomOutlierComparisonControls(condition);
+}
+
+function updateCustomOutlierComparisonControls(condition) {
+  const row = condition.closest(".custom-outlier-rule");
+  const select = condition.querySelector(
+    '[data-field="condition_other_target"]',
+  );
+  if (!row || !select) return;
+  const columns = customOutlierTargets.filter(
+    (target) => target.target_type === "column",
+  );
+  const selected = select.value;
+  select.replaceChildren();
+  const placeholder = document.createElement("option");
+  placeholder.value = "";
+  placeholder.textContent = columns.length
+    ? "Select a column…"
+    : "No tabular columns available";
+  select.appendChild(placeholder);
+  columns.forEach((target) => {
+    const option = document.createElement("option");
+    option.value = target.name;
+    option.textContent = target.display_label || target.name;
+    select.appendChild(option);
+  });
+  if (selected && !columns.some((target) => target.name === selected)) {
+    const unavailable = document.createElement("option");
+    unavailable.value = selected;
+    unavailable.textContent = `${selected} (not available)`;
+    unavailable.disabled = true;
+    select.appendChild(unavailable);
+  }
+  select.value = selected;
+  select.disabled = columns.length === 0;
+  const isRegex =
+    row.querySelector('[data-field="target_match"]')?.value === "regex";
+  const target = selectedTargetPickerInputs(
+    row.querySelector('[data-field="target"][data-target-picker]'),
+  )[0];
+  const targetType = isRegex
+    ? customOutlierRegexTargetType(row)
+    : target?.dataset.targetType;
+  const supported = columns.length > 0 && targetType !== "hdf5_dataset";
+  condition.querySelector(
+    '[data-field="condition_type"] option[value="compare"]',
+  ).disabled = !supported;
+  const summary = condition.querySelector(
+    '[data-section="comparison-summary"]',
+  );
+  const left = isRegex
+    ? row.querySelector('[data-field="target_regex"]')?.value
+    : target?.value;
+  const operator = condition.querySelector(
+    '[data-field="condition_operator"]',
+  )?.value;
+  summary.textContent = !supported
+    ? "Column comparisons require a tabular target. Use Range or Regex for HDF5 datasets."
+    : left && selected
+      ? `Valid when ${left} ${operator} ${selected}.`
+      : "Choose the target above and a comparison column.";
 }
 
 function serializeCustomOutlierCriteria(row) {
@@ -2674,6 +4892,17 @@ function serializeCustomOutlierCondition(condition) {
         "",
     };
   }
+  if (type === "compare") {
+    return {
+      type: "compare",
+      operator:
+        condition.querySelector('[data-field="condition_operator"]')?.value ||
+        "<=",
+      other_target:
+        condition.querySelector('[data-field="condition_other_target"]')
+          ?.value || "",
+    };
+  }
 
   const min = condition.querySelector('[data-field="condition_min"]')?.value;
   const max = condition.querySelector('[data-field="condition_max"]')?.value;
@@ -2704,9 +4933,18 @@ function validateCustomOutlierRuleSelection(rules) {
   }
   for (const rule of rules) {
     const ruleName = rule.name || rule.id || "Custom outlier rule";
+    if (!rule.target)
+      return showCustomOutlierValidationError(
+        `${ruleName}: select a target before submitting or saving.`,
+      );
     const error = validateCustomOutlierCriteria(rule.criteria, ruleName);
     if (error) return showCustomOutlierValidationError(error);
+    const targetError = validateCustomOutlierBuilderTargets(rule);
+    if (targetError) return showCustomOutlierValidationError(targetError);
   }
+  const fileError = validateCustomOutlierRulesFile(rules);
+  if (fileError) return showCustomOutlierValidationError(fileError);
+  document.getElementById("custom-outlier-message")?.classList.add("hidden");
   return true;
 }
 
@@ -2762,6 +5000,18 @@ function validateCustomOutlierCriteria(criteria, ruleName) {
     return null;
   }
   if (criteria.type === "regex") return null;
+  if (criteria.type === "compare") {
+    if (!["<", "<=", ">", ">=", "==", "!="].includes(criteria.operator)) {
+      return `${ruleName} compare condition requires operator <, <=, >, >=, ==, or !=.`;
+    }
+    if (
+      typeof criteria.other_target !== "string" ||
+      !criteria.other_target.trim()
+    ) {
+      return `${ruleName}: select a comparison column.`;
+    }
+    return null;
+  }
   return `${ruleName} has an unsupported condition type.`;
 }
 
@@ -2772,7 +5022,7 @@ function showCustomOutlierValidationError(text) {
     message.classList.remove("hidden");
   }
   if (typeof showToast === "function") {
-    showToast(text, "error");
+    showToast(text, "error", 5000);
   }
   return false;
 }
@@ -2854,6 +5104,7 @@ function pollAsyncMetric(taskId, metricName, cacheKey, checkUrlBase) {
     duplicity_by_features: "Duplicates by Selected Features",
     feature_coverage_ratio: "Feature Coverage Ratio",
     temporal_completeness: "Temporal Completeness",
+    grouped_time_series: "Grouped Time Series",
     null_count_trend: "Null Count Trend",
     correlations: "Correlation Analysis",
     feature_relevance: "Feature Relevance",
@@ -2904,7 +5155,7 @@ function pollAsyncMetric(taskId, metricName, cacheKey, checkUrlBase) {
     const checkUrl = checkUrlBase.includes("globus")
       ? `${checkUrlBase}${taskId}`
       : `${checkUrlBase}${taskId}/${encodeURIComponent(metricName)}`;
-    fetch(checkUrl)
+    fetchWorkspaceDataset(checkUrl)
       .then((r) => r.json())
       .then((response) => {
         const card = document.getElementById(placeholderId);
@@ -2921,6 +5172,7 @@ function pollAsyncMetric(taskId, metricName, cacheKey, checkUrlBase) {
           // {Completeness: {...}, Outliers: {...}, Duplicity: {...}})
           // vs a single metric result (has Description/Visualization at top level)
           const result = response.result;
+          adoptValidatedVariableUnitMetadata(result);
           const isBundle =
             typeof result === "object" &&
             result !== null &&
@@ -2934,6 +5186,9 @@ function pollAsyncMetric(taskId, metricName, cacheKey, checkUrlBase) {
             );
 
           const tempDiv = document.createElement("div");
+          const executionNote = checkUrlBase.includes("globus")
+            ? '<p class="mb-3 text-xs text-gray-500 dark:text-gray-400">Execution location: Globus Compute worker</p>'
+            : "";
           if (isBundle) {
             // Render each sub-metric as its own card (matches local renderWorkspaceResults)
             let html = "";
@@ -2942,9 +5197,10 @@ function pollAsyncMetric(taskId, metricName, cacheKey, checkUrlBase) {
                 html += buildResultCard(subType, subResult);
               }
             }
-            tempDiv.innerHTML = html;
+            tempDiv.innerHTML = executionNote + html;
           } else {
-            tempDiv.innerHTML = buildResultCard(metricName, result);
+            tempDiv.innerHTML =
+              executionNote + buildResultCard(metricName, result);
           }
 
           // Replace placeholder with all rendered cards
@@ -3004,13 +5260,14 @@ function pollAsyncMetric(taskId, metricName, cacheKey, checkUrlBase) {
 function buildResultCard(type, results) {
   if (typeof results !== "object" || results === null) return "";
 
+  const displayResults = variableUnitResultsForDisplay(type, results);
   const description = results.Description || "";
-  const error = results.Error || "";
+  const error = variableUnitErrorForDisplay(type, results.Error || "");
   const interpretation = results["Graph interpretation"];
   const visualizations = [];
   const scores = {};
 
-  for (const [key, value] of Object.entries(results)) {
+  for (const [key, value] of Object.entries(displayResults)) {
     if (
       key === "Description" ||
       key === "Error" ||
@@ -3280,7 +5537,7 @@ function renderCustomOutlierPreviewTable(previewByRule) {
     html += `<td class="px-3 py-2 font-medium text-gray-900 dark:text-white">${escapeHtml(row.rule_name)}</td>`;
     html += `<td class="px-3 py-2 font-mono text-xs text-gray-700 dark:text-gray-300 whitespace-nowrap">${escapeHtml(formatValue(locationDisplay))}</td>`;
     html += `<td class="px-3 py-2 text-right font-mono text-xs text-gray-700 dark:text-gray-300">${escapeHtml(formatValue(row.value))}</td>`;
-    html += `<td class="px-3 py-2 font-mono text-xs text-gray-900 dark:text-white whitespace-nowrap">${escapeHtml(row.flag)}</td>`;
+    html += `<td class="px-3 py-2 min-w-48 max-w-md text-sm text-gray-900 dark:text-white whitespace-normal break-words">${escapeHtml(row.flag)}</td>`;
     html += `<td class="px-3 py-2 text-right">`;
     html += `<details class="inline-block text-left">`;
     html += `<summary class="cursor-pointer text-xs font-medium text-blue-600 hover:text-blue-700 dark:text-blue-400 dark:hover:text-blue-300">Expand</summary>`;
@@ -3296,11 +5553,15 @@ function renderCustomOutlierPreviewTable(previewByRule) {
 
 function formatOutlierFlagFallback(reason) {
   const labels = {
-    below_min: "< min",
-    above_max: "> max",
-    regex_mismatch: "!=",
-    non_numeric: "NaN",
-    missing: "missing",
+    below_min: "Below the allowed minimum",
+    above_max: "Above the allowed maximum",
+    regex_mismatch: "Does not match the required pattern",
+    non_numeric: "A numeric value is required",
+    missing: "A required value is missing",
+    comparison_mismatch: "Does not satisfy the column comparison",
+    invalid_comparison: "Comparison requires finite numbers",
+    or_mismatch: "Matches none of the alternatives",
+    not_mismatch: "Matches an excluded condition",
   };
   return labels[reason] || reason || "";
 }
@@ -3320,6 +5581,7 @@ function findCustomOutlierExport(result) {
 function downloadCustomOutlierExportCsv() {
   const exportByRule = findCustomOutlierExport(lastMetricResult);
   const rows = flattenOutlierExportRows(exportByRule);
+  const includeReferences = rows.some((row) => row.reference_values);
   const headers = [
     "rule_key",
     "rule_id",
@@ -3334,6 +5596,7 @@ function downloadCustomOutlierExportCsv() {
     "source_line",
     "row_index",
   ];
+  if (includeReferences) headers.push("reference_values");
   const csvRows = [headers.join(",")];
   for (const row of rows) {
     const location = row.location || {};
@@ -3351,6 +5614,8 @@ function downloadCustomOutlierExportCsv() {
       location.source_line ?? "",
       location.row_index ?? "",
     ];
+    if (includeReferences)
+      values.push(JSON.stringify(row.reference_values || {}));
     csvRows.push(values.map(csvEscape).join(","));
   }
   const blob = new Blob([csvRows.join("\n")], { type: "text/csv" });
@@ -3382,6 +5647,7 @@ function toggleAllCheckboxes(btn, containerId, checked) {
     if (!cb.disabled) cb.checked = checked;
   });
   updateCheckboxCount(containerId);
+  el.dispatchEvent(new Event("change", { bubbles: true }));
 }
 
 /** Update the "N selected / M features" counter. */
@@ -3775,8 +6041,16 @@ function renderReadinessFairResult(data, resultContainer) {
   return true;
 }
 
+// Choosing a file and changing the metadata type both submit, so an earlier request
+// can still be in flight. Only a form's newest submission may write its results.
+const _fairGenerations = new WeakMap();
+
 function submitFairAssessmentForm(form, resultContainer, callbacks) {
   if (!form) return Promise.resolve();
+
+  const generation = (_fairGenerations.get(form) || 0) + 1;
+  _fairGenerations.set(form, generation);
+  const superseded = () => _fairGenerations.get(form) !== generation;
 
   const formData = new FormData(form);
   if (resultContainer) {
@@ -3785,9 +6059,13 @@ function submitFairAssessmentForm(form, resultContainer, callbacks) {
       '<p class="text-center py-4 text-sm text-gray-500 dark:text-gray-400">Processing…</p>';
   }
 
-  return fetch("/fair-assessment", { method: "POST", body: formData })
+  return fetchWorkspaceDataset("/fair-assessment", {
+    method: "POST",
+    body: formData,
+  })
     .then((response) => response.json())
     .then((data) => {
+      if (superseded()) return;
       const resultData = { ...data };
       delete resultData.cached;
       delete resultData.build_time_seconds;
@@ -3801,11 +6079,33 @@ function submitFairAssessmentForm(form, resultContainer, callbacks) {
     })
     .catch((error) => {
       console.error("Error:", error);
+      if (superseded()) return;
       if (resultContainer) {
         resultContainer.innerHTML = `<div class="p-4 text-sm text-red-800 rounded-lg bg-red-50 dark:bg-red-900/20 dark:text-red-400" role="alert">Error: ${escapeHtml(error.message)}</div>`;
       }
       callbacks?.onError?.(error);
     });
+}
+
+/**
+ * Wire the landing page's Metadata tab (no dataset loaded). Like the dataset
+ * upload, it has no Submit button: choosing a file runs the check, and changing
+ * the metadata type re-runs it on the chosen file.
+ */
+function initLandingFairTab() {
+  const fileInput = document.getElementById("fair-file");
+  _wireFairFileInput(
+    fileInput,
+    document.getElementById("fairFileLabel"),
+    document.getElementById("fairUploadIcon"),
+  );
+  const runIfFileChosen = () => {
+    if (fileInput?.files.length) submitFairAssessment();
+  };
+  fileInput?.addEventListener("change", runIfFileChosen);
+  document
+    .getElementById("fair-metadata-type")
+    ?.addEventListener("change", runIfFileChosen);
 }
 
 function submitFairAssessment() {
@@ -3870,7 +6170,7 @@ function _restoreReadinessFairFromCache(fairPayload) {
 
 /** Restore optional FAIR compliance from server cache (separate lightweight fetch). */
 function _tryRestoreCachedReadinessFair() {
-  return fetch("/cached-result/readiness_report_fair")
+  return fetchWorkspaceDataset("/cached-result/readiness_report_fair")
     .then((r) => r.json())
     .then((resp) => {
       if (
@@ -4024,7 +6324,7 @@ function submitCustomMetric() {
   );
 
   // Return the promise so withSubmitGuard re-enables the button when it settles.
-  return fetch("/custom-metrics?return_type=json", {
+  return fetchWorkspaceDataset("/custom-metrics?return_type=json", {
     method: "POST",
     body: formData,
   })
@@ -4106,61 +6406,443 @@ function buildCategoricalSummaryTable(summary) {
 // ==================== Histograms ====================
 
 /**
- * Render histogram images in the data overview panel.
- * @param {Object} histograms - Dict of {column_theme: base64_img} from /summary-statistics
- * @param {string} [containerId]
- * @param {boolean} [skipHeading]
- * @param {string} [layout] - "compact" (default) or "large" for readiness report
+ * Strip the "_light" suffix the server keys chart images with.
+ * @param {Object} charts - {`${column}_light`: base64}
+ * @returns {Object} {column: base64}
+ */
+function _chartsByColumn(charts) {
+  const columns = {};
+  for (const [key, base64] of Object.entries(charts || {})) {
+    if (key.endsWith("_light")) {
+      columns[key.slice(0, -"_light".length)] = base64;
+    }
+  }
+  return columns;
+}
+
+/**
+ * Swap a distribution card between its line and bar rendering (issue #212).
+ * Both PNGs ship with the summary, so this is a src swap, not a refetch.
+ *
+ * The line PNG is read back off the <img> rather than mirrored into a data-
+ * attribute: these are ~15-30 KB of base64 each, and duplicating them into the
+ * markup doubled the rendered size of the whole section for no gain.
+ * @param {HTMLElement} button - the clicked Line/Bar button
+ * @param {string} kind - "line" or "bar"
+ */
+function toggleDistributionChart(button, kind) {
+  const card = button.closest("[data-chart-card]");
+  if (!card) return;
+  const img = card.querySelector("img");
+  if (!img) return;
+  // Captured once, before the first swap replaces it.
+  if (card._chartLineSrc === undefined) {
+    card._chartLineSrc = img.getAttribute("src");
+  }
+  const next =
+    kind === "bar"
+      ? card.dataset.chartBar &&
+        `data:image/png;base64,${card.dataset.chartBar}`
+      : card._chartLineSrc;
+  if (!next) return;
+  img.src = next;
+
+  card.querySelectorAll("[data-chart-toggle]").forEach((btn) => {
+    const active = btn.dataset.chartToggle === kind;
+    btn.classList.toggle("bg-blue-600", active);
+    btn.classList.toggle("text-white", active);
+    btn.classList.toggle("text-gray-600", !active);
+    btn.classList.toggle("dark:text-gray-300", !active);
+    btn.setAttribute("aria-pressed", String(active));
+  });
+}
+
+/**
+ * Build one distribution-chart grid.
+ * @param {Object} histograms - {`${column}_light`: base64} shown by default
+ * @param {string} [title] - section heading; omitted when falsy
+ * @param {Object} [altBars] - optional bar-chart twin per column; when a column
+ *   has one, the card gets a Line/Bar toggle
+ * @param {boolean} [large] - bigger, two-column layout for the readiness report
+ */
+function buildHistogramSection(histograms, title, altBars, large) {
+  if (!histograms) return "";
+  // Always use the light variant — CSS filter handles dark mode
+  const columns = _chartsByColumn(histograms);
+  if (Object.keys(columns).length === 0) return "";
+  const bars = _chartsByColumn(altBars);
+
+  const gridClass = large
+    ? "grid grid-cols-1 sm:grid-cols-2 gap-6"
+    : "grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4";
+  const imgClass = large ? "w-full h-auto object-contain" : "w-full";
+
+  let html = title
+    ? `<h3 class="text-sm font-semibold text-gray-900 dark:text-white mb-3 uppercase tracking-wide">${title}</h3>`
+    : "";
+  html += `<div class="${gridClass} mb-6">`;
+  for (const [colName, base64] of Object.entries(columns)) {
+    const bar = bars[colName];
+    const safeName = escapeHtml(colName);
+    html += `
+      <div data-chart-card${bar ? ` data-chart-bar="${bar}"` : ""} class="bg-white dark:bg-gray-700/50 border border-gray-200 dark:border-gray-600 rounded-lg overflow-hidden">
+        <img src="data:image/png;base64,${base64}" alt="Distribution of ${safeName}" class="${imgClass}" />
+        <div class="flex items-center justify-between gap-2 px-3 py-2 text-xs border-t border-gray-200 dark:border-gray-600">
+          <span class="font-medium text-gray-600 dark:text-gray-400 truncate" title="${safeName}">${safeName}</span>
+          ${
+            bar
+              ? `<span class="shrink-0 inline-flex rounded-md border border-gray-300 dark:border-gray-600 overflow-hidden" role="group" aria-label="Chart type for ${safeName}">
+            <button type="button" data-chart-toggle="line" aria-pressed="true" onclick="toggleDistributionChart(this, 'line')" class="px-2 py-0.5 text-xs font-medium bg-blue-600 text-white">Line</button>
+            <button type="button" data-chart-toggle="bar" aria-pressed="false" onclick="toggleDistributionChart(this, 'bar')" class="px-2 py-0.5 text-xs font-medium text-gray-600 dark:text-gray-300">Bar</button>
+          </span>`
+              : ""
+          }
+        </div>
+      </div>
+    `;
+  }
+  html += "</div>";
+  return html;
+}
+
+/**
+ * Render distribution plots in the data overview panel: KDE curves for
+ * continuous columns and value-count bars for categorical columns.
+ * @param {Object} histograms - continuous KDE plots (`histograms`)
+ * @param {Object} [categoricalHistograms] - categorical bar charts
+ * @param {Object} [histogramBars] - binned twin of each KDE, enabling the
+ *   per-chart Line/Bar toggle. Categorical cards get none: they are already
+ *   bars, and a KDE over a discrete code is what column roles avoid.
  */
 function renderWorkspaceHistograms(
+  histograms,
+  categoricalHistograms,
+  histogramBars,
+) {
+  const container = document.getElementById("workspace-histograms");
+  if (!container) return;
+  container.innerHTML =
+    buildHistogramSection(
+      histograms,
+      "Numerical Feature Distributions",
+      histogramBars,
+    ) +
+    buildHistogramSection(
+      categoricalHistograms,
+      "Categorical Feature Distributions",
+    );
+}
+
+/**
+ * Render continuous-distribution charts into an arbitrary container, for
+ * reuse outside the main Data Overview panel (the Globus Compute summary,
+ * and the Readiness Report's embedded overview).
+ * @param {Object} histograms - continuous KDE plots
+ * @param {string} [containerId] - defaults to "workspace-histograms"
+ * @param {boolean} [skipHeading]
+ * @param {string} [layout] - "large" for the readiness report, else compact
+ * @param {Object} [bars] - binned twin of each KDE, enabling the Line/Bar toggle
+ */
+function renderWorkspaceHistogramsInto(
   histograms,
   containerId,
   skipHeading,
   layout,
+  bars,
 ) {
   const container = document.getElementById(
     containerId || "workspace-histograms",
   );
   if (!container) return;
+  container.innerHTML = buildHistogramSection(
+    histograms,
+    skipHeading ? null : "Numerical Feature Distributions",
+    bars,
+    layout === "large",
+  );
+}
 
-  const isLarge = layout === "large";
-  const gridClass = isLarge
-    ? "grid grid-cols-1 sm:grid-cols-2 gap-6"
-    : "grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4";
-  const imgClass = isLarge ? "w-full h-auto object-contain" : "w-full";
+/**
+ * Build the editable column-roles panel. Each column shows its inferred role
+ * (continuous/categorical/identifier) in a dropdown the user can change; the
+ * Apply button persists overrides and recomputes the overview.
+ * @param {Object} roles - {column: role} from /summary-statistics
+ */
+function buildColumnRolesEditor(roles) {
+  if (!roles || Object.keys(roles).length === 0) return "";
+  const roleOptions = ["continuous", "categorical", "identifier"];
+  const cols = Object.keys(roles);
 
-  // Always use the light variant — CSS filter handles dark mode
-  const columns = {};
-  for (const [key, base64] of Object.entries(histograms)) {
-    if (key.endsWith("_light")) {
-      const colName = key.slice(0, -"_light".length);
-      columns[colName] = base64;
-    }
+  // Collapsed by default: the roles are inferred, and most readers never need
+  // to correct them. Uses the same <details> disclosure as the nested result
+  // sections, so it opens on click and keeps its state while the panel lives.
+  let html =
+    '<details id="column-roles-panel" class="group mt-6 mb-3">' +
+    '<summary class="cursor-pointer flex items-center gap-2 text-sm font-semibold text-gray-900 dark:text-white uppercase tracking-wide">' +
+    '<svg class="w-3 h-3 shrink-0 transition-transform group-open:rotate-180" viewBox="0 0 10 6"><path stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" fill="none" d="M1 1l4 4 4-4"/></svg>' +
+    "Override Column Types" +
+    `<span class="normal-case font-normal text-gray-500 dark:text-gray-400">(${cols.length})</span>` +
+    "</summary>" +
+    '<div class="mt-3">';
+
+  // Search + Apply (app-standard control sizing; left-aligned).
+  html += '<div class="flex items-center gap-2 mb-3 text-left">';
+  html +=
+    '<input id="roles-search" type="text" oninput="filterColumnRoles()" placeholder="Filter columns by name…" ' +
+    'class="flex-1 px-3 py-2 text-sm border border-gray-300 rounded-lg dark:border-gray-600 dark:bg-gray-700 dark:text-white focus:ring-blue-500 focus:border-blue-500" />';
+  html +=
+    '<button id="apply-roles-btn" onclick="applyColumnRoles()" class="px-3 py-2 text-sm font-medium rounded-lg bg-blue-600 text-white hover:bg-blue-700 disabled:opacity-50 whitespace-nowrap">Apply</button>';
+  html += "</div>";
+
+  // Capped grid (no scroll — the 14-row limit keeps it compact at any width)
+  html +=
+    '<div id="column-roles-grid" class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2 mb-1 text-left">';
+  cols.forEach((col) => {
+    html += `
+      <div class="role-row flex items-center justify-between gap-3 px-3 py-2 bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-600 rounded-lg" data-col="${escapeHtml(col)}">
+        <span class="text-sm font-mono text-gray-900 dark:text-white truncate" title="${escapeHtml(col)}">${escapeHtml(col)}</span>
+        <select data-col="${escapeHtml(col)}" class="role-select" style="flex-shrink:0;">
+          ${roleOptions.map((r) => `<option value="${r}" ${roles[col] === r ? "selected" : ""}>${r}</option>`).join("")}
+        </select>
+      </div>`;
+  });
+  // "More available" tile — occupies the 15th slot when matches exceed the cap.
+  html +=
+    '<div id="roles-more" class="flex items-center justify-center gap-1 px-3 py-2 text-xs text-gray-500 dark:text-gray-400 bg-gray-50 dark:bg-gray-800/50 border border-dashed border-gray-300 dark:border-gray-600 rounded-lg" style="display:none;"></div>';
+  html += "</div>";
+  html +=
+    '<p id="roles-empty" class="text-xs text-gray-400 italic py-2" style="display:none;">No columns match the filter.</p>';
+  html += "</div></details>";
+  return html;
+}
+
+// Show at most this many matching rows; the rest collapse into a "more" tile.
+const ROLES_VISIBLE_LIMIT = 14;
+
+/** Live-filter the column-role rows by name substring and/or selected role. */
+function filterColumnRoles() {
+  const q = (
+    document.getElementById("roles-search")?.value || ""
+  ).toLowerCase();
+  let matched = 0;
+  document.querySelectorAll("#column-roles-grid .role-row").forEach((row) => {
+    const col = (row.getAttribute("data-col") || "").toLowerCase();
+    const nameMatch = !q || col.includes(q);
+    // Show only the first N matches; matches beyond the cap stay hidden.
+    const show = nameMatch && matched < ROLES_VISIBLE_LIMIT;
+    row.style.display = show ? "" : "none";
+    if (nameMatch) matched++;
+  });
+
+  const overflow = Math.max(0, matched - ROLES_VISIBLE_LIMIT);
+  const more = document.getElementById("roles-more");
+  if (more) {
+    more.textContent = `+${overflow} more — narrow with search`;
+    more.style.display = overflow > 0 ? "" : "none";
   }
+  const empty = document.getElementById("roles-empty");
+  if (empty) {
+    empty.style.display = matched === 0 ? "" : "none";
+  }
+}
 
-  if (Object.keys(columns).length === 0) {
-    container.innerHTML = "";
+/** Gather role overrides, persist them, and recompute the overview. */
+function applyColumnRoles() {
+  const overrides = {};
+  document.querySelectorAll("#column-roles-grid .role-select").forEach((s) => {
+    overrides[s.getAttribute("data-col")] = s.value;
+  });
+  const btn = document.getElementById("apply-roles-btn");
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = "Applying…";
+  }
+  fetchWorkspaceDataset("/column-roles", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ column_roles: overrides }),
+  })
+    .then((r) => r.json())
+    .then(() => refreshWorkspaceSummary())
+    .catch((err) => {
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = "Apply";
+      }
+      console.error("Error applying column roles:", err);
+    });
+}
+
+/** Re-fetch /summary-statistics and re-render the overview (after a role change). */
+function refreshWorkspaceSummary() {
+  const container = document.getElementById("workspace-summary");
+  if (container)
+    container.innerHTML =
+      '<div class="text-center py-8 text-sm text-gray-500 dark:text-gray-400">Recomputing summary…</div>';
+  const hist = document.getElementById("workspace-histograms");
+  if (hist) hist.innerHTML = "";
+  _beginServerProcessing();
+  return fetchWorkspaceDataset("/summary-statistics")
+    .then((r) => r.json())
+    .then((data) => renderWorkspaceSummary(data))
+    .catch((err) => {
+      if (container)
+        container.innerHTML = `<p class="text-sm" style="color: red;">Error loading summary: ${err.message}</p>`;
+    })
+    .finally(() => _endServerProcessing());
+}
+
+/** Render the whole Data Overview panel from a /summary-statistics payload. */
+function renderWorkspaceSummary(data) {
+  const container = document.getElementById("workspace-summary");
+  if (!container) return;
+
+  if (!data.success) {
+    // A multi-dataset HDF5 file reports failure until datasets are picked.
+    if (data.needs_dataset_selection && data.datasets?.length) {
+      renderHdf5DatasetPicker(container, data);
+      return;
+    }
+    container.innerHTML = `
+      <div class="flex items-start gap-2 p-3 text-sm rounded-lg bg-amber-50 text-amber-800 dark:bg-amber-900/20 dark:text-amber-300 border border-amber-200 dark:border-amber-800">
+        <svg class="w-4 h-4 mt-0.5 shrink-0" fill="none" stroke="currentColor" stroke-width="1.5" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M12 9v3.75m9-.75a9 9 0 11-18 0 9 9 0 0118 0zm-9 3.75h.008v.008H12v-.008z"/></svg>
+        <span>${escapeHtml(data.message || "Unable to load summary.")}</span>
+      </div>`;
     return;
   }
 
+  const idCount = (data.identifier_features || []).length;
   let html = "";
-  if (!skipHeading) {
-    html +=
-      '<h3 class="text-sm font-semibold text-gray-900 dark:text-white mb-3 uppercase tracking-wide">Numerical Feature Distributions</h3>';
-  }
-  html += `<div class="${gridClass}">`;
 
-  for (const [colName, base64] of Object.entries(columns)) {
+  if (data.hdf5_multi_dataset || data.root_tree_selected) {
+    const keys = (data.selected_dataset_keys || []).join(", ");
+    const keysDisplay = keys.length > 80 ? `${keys.slice(0, 77)}...` : keys;
+    const escapedKeys = keys
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/"/g, "&quot;");
+    const escapedDisplay = keysDisplay
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;");
     html += `
-      <div class="bg-white dark:bg-gray-700/50 border border-gray-200 dark:border-gray-600 rounded-lg overflow-hidden">
-        <img src="data:image/png;base64,${base64}" alt="Distribution of ${escapeHtml(colName)}" class="${imgClass}" />
-        <div class="px-3 py-2 text-xs text-center font-medium text-gray-600 dark:text-gray-400 border-t border-gray-200 dark:border-gray-600">${escapeHtml(colName)}</div>
-      </div>
-    `;
+      <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 mb-4 pb-4 border-b border-gray-200 dark:border-gray-700">
+        <p class="text-sm text-gray-600 dark:text-gray-400">
+          ${data.root_tree_selected ? "ROOT tree:" : "HDF5 datasets:"}
+          <span class="font-mono text-xs text-gray-800 dark:text-gray-200" title="${escapedKeys}">${escapedDisplay || "selected"}</span>
+        </p>
+        <button type="button" onclick="returnToHdf5DatasetPicker()" class="shrink-0 inline-flex items-center gap-1.5 px-3 py-1.5 text-sm font-medium rounded-lg border border-gray-300 dark:border-gray-600 text-gray-700 dark:text-gray-200 bg-white dark:bg-gray-800 hover:bg-gray-50 dark:hover:bg-gray-700">
+          <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="1.5" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M10.5 19.5L3 12m0 0l7.5-7.5M3 12h18"/></svg>
+          Change dataset selection
+        </button>
+      </div>`;
   }
 
-  html += "</div>";
+  html += excludedColumnsBanner(data.excluded_columns);
+
+  html += `
+    <div class="grid grid-cols-2 sm:grid-cols-5 gap-4 mb-6">
+      <div class="p-4 bg-gray-50 dark:bg-gray-700/50 border border-gray-200 dark:border-gray-600 rounded-lg text-center">
+        <div class="text-3xl font-bold text-gray-900 dark:text-white">${data.records_count.toLocaleString()}</div>
+        <div class="text-xs font-medium text-gray-500 dark:text-gray-400 mt-1 uppercase tracking-wide">Records</div>
+      </div>
+      <div class="p-4 bg-gray-50 dark:bg-gray-700/50 border border-gray-200 dark:border-gray-600 rounded-lg text-center">
+        <div class="text-3xl font-bold text-gray-900 dark:text-white">${data.features_count}</div>
+        <div class="text-xs font-medium text-gray-500 dark:text-gray-400 mt-1 uppercase tracking-wide">Features</div>
+      </div>
+      <div class="p-4 bg-gray-50 dark:bg-gray-700/50 border border-gray-200 dark:border-gray-600 rounded-lg text-center">
+        <div class="text-3xl font-bold text-gray-900 dark:text-white">${data.numerical_features?.length || 0}</div>
+        <div class="text-xs font-medium text-gray-500 dark:text-gray-400 mt-1 uppercase tracking-wide">Continuous</div>
+      </div>
+      <div class="p-4 bg-gray-50 dark:bg-gray-700/50 border border-gray-200 dark:border-gray-600 rounded-lg text-center">
+        <div class="text-3xl font-bold text-gray-900 dark:text-white">${data.categorical_features?.length || 0}</div>
+        <div class="text-xs font-medium text-gray-500 dark:text-gray-400 mt-1 uppercase tracking-wide">Categorical</div>
+      </div>
+      <div class="p-4 bg-gray-50 dark:bg-gray-700/50 border border-gray-200 dark:border-gray-600 rounded-lg text-center">
+        <div class="text-3xl font-bold text-gray-900 dark:text-white">${idCount}</div>
+        <div class="text-xs font-medium text-gray-500 dark:text-gray-400 mt-1 uppercase tracking-wide">Identifiers</div>
+      </div>
+    </div>
+  `;
+
+  html += buildColumnRolesEditor(data.column_roles);
+
+  // Numerical (continuous) statistics table — rows = features, columns = stats
+  if (
+    data.summary_statistics &&
+    Object.keys(data.summary_statistics).length > 0
+  ) {
+    const features = Object.keys(data.summary_statistics);
+    const allStats = Object.keys(data.summary_statistics[features[0]]);
+    html +=
+      '<h3 class="text-sm font-semibold text-gray-900 dark:text-white mt-6 mb-3 uppercase tracking-wide">Numerical Features</h3>';
+    const preferredOrder = [
+      "count",
+      "min",
+      "25th percentile",
+      "50th percentile",
+      "mean",
+      "75th percentile",
+      "max",
+      "std",
+    ];
+    const statKeys = preferredOrder
+      .filter((s) => allStats.includes(s))
+      .concat(allStats.filter((s) => !preferredOrder.includes(s)));
+
+    html += '<div class="relative overflow-x-auto rounded-lg shadow-sm">';
+    html +=
+      '<table class="w-full text-sm text-left text-gray-500 dark:text-gray-400">';
+    html +=
+      '<thead class="text-xs text-gray-700 uppercase bg-gray-50 dark:bg-gray-700 dark:text-gray-400"><tr>';
+    html += '<th scope="col" class="px-4 py-3">Feature</th>';
+    statKeys.forEach((s) => {
+      html += `<th scope="col" class="px-4 py-3 text-right">${s}</th>`;
+    });
+    html += "</tr></thead><tbody>";
+    features.forEach((feat, i) => {
+      const stripe =
+        i % 2 === 0
+          ? "bg-white dark:bg-gray-800"
+          : "bg-gray-50 dark:bg-gray-700/50";
+      html += `<tr class="${stripe} border-b dark:border-gray-700">`;
+      html += `<td class="px-4 py-2 font-medium text-gray-900 dark:text-white whitespace-nowrap">${escapeHtml(feat)}</td>`;
+      statKeys.forEach((s) => {
+        html += `<td class="px-4 py-2 font-mono text-xs text-right">${data.summary_statistics[feat][s] ?? "—"}</td>`;
+      });
+      html += "</tr>";
+    });
+    html += "</tbody></table></div>";
+  }
+
+  html += buildCategoricalSummaryTable(data.categorical_summary);
+
+  // Identifiers: excluded from stats/plots, listed for transparency
+  if (
+    data.identifier_summary &&
+    Object.keys(data.identifier_summary).length > 0
+  ) {
+    html +=
+      '<h3 class="text-sm font-semibold text-gray-900 dark:text-white mt-6 mb-2 uppercase tracking-wide">Identifiers</h3>';
+    html +=
+      '<p class="text-xs text-gray-500 dark:text-gray-400 mb-3">Treated as identifiers and excluded from statistics, distributions, and correlations.</p>';
+    html += '<div class="flex flex-wrap gap-2">';
+    Object.keys(data.identifier_summary).forEach((col) => {
+      const info = data.identifier_summary[col] || {};
+      html += `<span class="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs rounded-lg bg-gray-100 dark:bg-gray-700 text-gray-700 dark:text-gray-300"><span class="font-mono">${escapeHtml(col)}</span><span class="opacity-60">${(info.unique ?? 0).toLocaleString()} distinct</span></span>`;
+    });
+    html += "</div>";
+  }
+
   container.innerHTML = html;
+
+  // Apply the default "Needs review" filter so continuous columns start hidden.
+  filterColumnRoles();
+
+  renderWorkspaceHistograms(
+    data.histograms,
+    data.categorical_histograms,
+    data.histogram_bars,
+  );
 }
 
 /**
@@ -4187,10 +6869,47 @@ function renderCategoricalPieCharts(charts, containerId) {
   container.innerHTML = html;
 }
 
+/** Show a single-tree selector for ROOT files. */
+function renderRootTreePicker(container, data) {
+  const checked = new Set(data.current_checked_keys || []);
+  container.innerHTML = `
+    <h3 class="text-lg font-semibold mb-2">Select a ROOT tree</h3>
+    <p class="text-sm mb-4">${escapeHtml(data.message)}</p>
+    <div class="space-y-2 mb-4">
+      ${(data.datasets || [])
+        .map(
+          (ds) => `
+        <label class="flex items-center gap-3 p-3 border rounded-lg cursor-pointer">
+          <input type="radio" name="root-tree" value="${escapeHtml(ds.path)}" ${checked.has(ds.path) ? "checked" : ""} />
+          <span>${escapeHtml(ds.path)} (${escapeHtml(ds.shape[0])} entries)</span>
+        </label>`,
+        )
+        .join("")}
+    </div>
+    <button type="button" class="px-4 py-2 rounded-lg bg-blue-600 text-white disabled:opacity-50" data-load-root-tree disabled>Load selected tree</button>`;
+  const button = container.querySelector("[data-load-root-tree]");
+  const selection = () =>
+    container.querySelector('input[name="root-tree"]:checked');
+  container.querySelectorAll('input[name="root-tree"]').forEach((radio) => {
+    radio.addEventListener("change", () => {
+      button.disabled = !selection();
+    });
+  });
+  button.disabled = !selection();
+  button.addEventListener("click", () => {
+    const selected = selection();
+    if (selected) selectHdf5Datasets([selected.value]);
+  });
+}
+
 /**
  * Show dataset picker for multi-dataset HDF5 files.
  */
 function renderHdf5DatasetPicker(container, data) {
+  if (data.file_type === ".root") {
+    renderRootTreePicker(container, data);
+    return;
+  }
   const datasets = data.datasets || [];
   const groups = data.groups || [];
   const checked = new Set(data.current_checked_keys || []);
@@ -4495,7 +7214,7 @@ function selectHdf5Datasets(paths) {
       <p class="mt-2 text-sm text-gray-500 dark:text-gray-400">Loading selected dataset(s)...</p>`;
   }
 
-  fetch("/filter-file", {
+  fetchWorkspaceDataset("/filter-file", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ keys: paths }),
@@ -4503,6 +7222,11 @@ function selectHdf5Datasets(paths) {
     .then((r) => r.json())
     .then((resp) => {
       if (resp.success) {
+        // The server cleared session["intent"] for this dataset switch, but
+        // this re-runs initWorkspace() without a page reload, so the
+        // page-load "already asked" flag would otherwise stay stuck true and
+        // the modal would never reopen for the new dataset.
+        window.AIDRIN_INTENT_ASKED = false;
         initWorkspace();
       } else if (container) {
         const p = document.createElement("p");
@@ -4533,7 +7257,7 @@ function clearWorkspaceFeatureDropdowns() {
 }
 
 /**
- * Return to the HDF5 dataset picker without re-uploading the file.
+ * Return to the dataset or tree picker without re-uploading the file.
  */
 function returnToHdf5DatasetPicker() {
   const container = document.getElementById("workspace-summary");
@@ -4548,7 +7272,7 @@ function returnToHdf5DatasetPicker() {
   }
   clearWorkspaceFeatureDropdowns();
 
-  fetch("/clear-dataset-selection", { method: "POST" })
+  fetchWorkspaceDataset("/clear-dataset-selection", { method: "POST" })
     .then((r) => r.json())
     .then((data) => {
       if (data.needs_dataset_selection && data.datasets?.length && container) {
@@ -4583,126 +7307,32 @@ function returnToHdf5DatasetPicker() {
  * @param {string} summaryContainerId - element ID for the stats/table.
  * @param {string} histogramsContainerId - element ID for the histograms.
  */
+/**
+ * Banner for columns the reader had to leave out to build a tabular frame
+ * (e.g. array-valued ROOT branches), so the feature counts next to it are not
+ * mistaken for the whole dataset.
+ *
+ * @param {Array} columns - excluded column names, or undefined.
+ * @returns {string} HTML for the banner, or "" when nothing was excluded.
+ */
+function excludedColumnsBanner(columns) {
+  const excluded = Array.isArray(columns) ? columns : [];
+  if (!excluded.length) return "";
+  return `
+    <div class="p-3 mb-4 rounded-lg border border-amber-300 dark:border-amber-600 bg-amber-50 dark:bg-amber-900/30 text-xs text-amber-800 dark:text-amber-200">
+      <span class="font-semibold">${excluded.length} column${excluded.length === 1 ? "" : "s"} excluded</span>
+      (array-valued, not representable in a table):
+      ${escapeHtml(excluded.join(", "))}
+    </div>`;
+}
+
 function loadDataOverview(summaryContainerId, histogramsContainerId) {
   const summaryId = summaryContainerId || "workspace-summary";
   const histogramsId = histogramsContainerId || "workspace-histograms";
 
-  return fetch("/summary-statistics")
+  return fetchWorkspaceDataset("/summary-statistics")
     .then((r) => r.json())
-    .then((data) => {
-      const container = document.getElementById(summaryId);
-      if (!container) return;
-
-      if (data.success) {
-        let html = "";
-        if (data.hdf5_multi_dataset) {
-          const keys = (data.selected_dataset_keys || []).join(", ");
-          const keysDisplay =
-            keys.length > 80 ? `${keys.slice(0, 77)}...` : keys;
-          const escapedKeys = escapeHtml(keys);
-          const escapedDisplay = escapeHtml(keysDisplay);
-          html += `
-          <div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 mb-4 pb-4 border-b border-gray-200 dark:border-gray-700">
-            <p class="text-sm text-gray-600 dark:text-gray-400">
-              HDF5 datasets:
-              <span class="font-mono text-xs text-gray-800 dark:text-gray-200" title="${escapedKeys}">${escapedDisplay || "selected"}</span>
-            </p>
-            <button type="button" onclick="returnToHdf5DatasetPicker()" class="shrink-0 inline-flex items-center gap-1.5 px-3 py-1.5 text-sm font-medium rounded-lg border border-gray-300 dark:border-gray-600 text-gray-700 dark:text-gray-200 bg-white dark:bg-gray-800 hover:bg-gray-50 dark:hover:bg-gray-700">
-              <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="1.5" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M10.5 19.5L3 12m0 0l7.5-7.5M3 12h18"/></svg>
-              Change dataset selection
-            </button>
-          </div>`;
-        }
-        html += `
-          <div class="grid grid-cols-2 sm:grid-cols-4 gap-4 mb-6">
-            <div class="p-4 bg-gray-50 dark:bg-gray-700/50 border border-gray-200 dark:border-gray-600 rounded-lg text-center">
-              <div class="text-3xl font-bold text-gray-900 dark:text-white">${data.records_count.toLocaleString()}</div>
-              <div class="text-xs font-medium text-gray-500 dark:text-gray-400 mt-1 uppercase tracking-wide">Records</div>
-            </div>
-            <div class="p-4 bg-gray-50 dark:bg-gray-700/50 border border-gray-200 dark:border-gray-600 rounded-lg text-center">
-              <div class="text-3xl font-bold text-gray-900 dark:text-white">${data.features_count}</div>
-              <div class="text-xs font-medium text-gray-500 dark:text-gray-400 mt-1 uppercase tracking-wide">Features</div>
-            </div>
-            <div class="p-4 bg-gray-50 dark:bg-gray-700/50 border border-gray-200 dark:border-gray-600 rounded-lg text-center">
-              <div class="text-3xl font-bold text-gray-900 dark:text-white">${data.numerical_features?.length || 0}</div>
-              <div class="text-xs font-medium text-gray-500 dark:text-gray-400 mt-1 uppercase tracking-wide">Numerical</div>
-            </div>
-            <div class="p-4 bg-gray-50 dark:bg-gray-700/50 border border-gray-200 dark:border-gray-600 rounded-lg text-center">
-              <div class="text-3xl font-bold text-gray-900 dark:text-white">${data.categorical_features?.length || 0}</div>
-              <div class="text-xs font-medium text-gray-500 dark:text-gray-400 mt-1 uppercase tracking-wide">Categorical</div>
-            </div>
-          </div>
-        `;
-
-        // Summary statistics table — pivoted: rows = features, columns = stats
-        if (
-          data.summary_statistics &&
-          Object.keys(data.summary_statistics).length > 0
-        ) {
-          const features = Object.keys(data.summary_statistics);
-          const allStats = Object.keys(data.summary_statistics[features[0]]);
-          html +=
-            '<h3 class="text-sm font-semibold text-gray-900 dark:text-white mb-3 uppercase tracking-wide">Numerical Features</h3>';
-          // Preferred order
-          const preferredOrder = [
-            "count",
-            "min",
-            "25th percentile",
-            "50th percentile",
-            "mean",
-            "75th percentile",
-            "max",
-            "std",
-          ];
-          const statKeys = preferredOrder
-            .filter((s) => allStats.includes(s))
-            .concat(allStats.filter((s) => !preferredOrder.includes(s)));
-
-          html += '<div class="relative overflow-x-auto rounded-lg shadow-sm">';
-          html +=
-            '<table class="w-full text-sm text-left text-gray-500 dark:text-gray-400">';
-          html +=
-            '<thead class="text-xs text-gray-700 uppercase bg-gray-50 dark:bg-gray-700 dark:text-gray-400"><tr>';
-          html += '<th scope="col" class="px-4 py-3">Feature</th>';
-          statKeys.forEach((s) => {
-            html += `<th scope="col" class="px-4 py-3 text-right">${s}</th>`;
-          });
-          html += "</tr></thead><tbody>";
-
-          features.forEach((feat, i) => {
-            const stripe =
-              i % 2 === 0
-                ? "bg-white dark:bg-gray-800"
-                : "bg-gray-50 dark:bg-gray-700/50";
-            html += `<tr class="${stripe} border-b dark:border-gray-700">`;
-            html += `<td class="px-4 py-2 font-medium text-gray-900 dark:text-white whitespace-nowrap">${escapeHtml(feat)}</td>`;
-            statKeys.forEach((s) => {
-              html += `<td class="px-4 py-2 font-mono text-xs text-right">${escapeHtml(formatValue(data.summary_statistics[feat][s] ?? "—"))}</td>`;
-            });
-            html += "</tr>";
-          });
-
-          html += "</tbody></table></div>";
-        }
-
-        html += buildCategoricalSummaryTable(data.categorical_summary);
-
-        container.innerHTML = html;
-
-        // Render histograms below the summary table
-        if (data.histograms) {
-          renderWorkspaceHistograms(data.histograms, histogramsId);
-        }
-      } else if (data.needs_dataset_selection && data.datasets?.length) {
-        renderHdf5DatasetPicker(container, data);
-      } else {
-        container.innerHTML = `
-          <div class="flex items-start gap-2 p-3 text-sm rounded-lg bg-amber-50 text-amber-800 dark:bg-amber-900/20 dark:text-amber-300 border border-amber-200 dark:border-amber-800">
-            <svg class="w-4 h-4 mt-0.5 shrink-0" fill="none" stroke="currentColor" stroke-width="1.5" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M12 9v3.75m9-.75a9 9 0 11-18 0 9 9 0 0118 0zm-9 3.75h.008v.008H12v-.008z"/></svg>
-            <span>${escapeHtml(data.message)}</span>
-          </div>`;
-      }
-    })
+    .then((data) => renderWorkspaceSummary(data))
     .catch((err) => {
       const container = document.getElementById(summaryId);
       if (container) {
@@ -4884,11 +7514,12 @@ function _applyReadinessVisualizations(section, root, vizMap) {
     if (vizMap.histograms) {
       const histHost = root.querySelector("#readiness-histograms-inner");
       if (histHost) {
-        renderWorkspaceHistograms(
+        renderWorkspaceHistogramsInto(
           vizMap.histograms,
           "readiness-histograms-inner",
           true,
           "large",
+          vizMap.histogram_bars,
         );
       }
     }
@@ -4931,7 +7562,7 @@ function _loadReadinessSectionVisualizations(section, root) {
   if (histHost && !histHost.childElementCount)
     histHost.innerHTML = _readinessVizSpinnerHtml();
 
-  return fetch(`/readiness-report/${section}/visualizations`)
+  return fetchWorkspaceDataset(`/readiness-report/${section}/visualizations`)
     .then((r) => r.json())
     .then((resp) => {
       if (!resp.success) {
@@ -5045,7 +7676,7 @@ function _fetchReadinessSection(section, container, renderFn) {
     _updateReadinessExportButton();
     return Promise.resolve();
   }
-  return fetch(`/readiness-report/${section}`)
+  return fetchWorkspaceDataset(`/readiness-report/${section}`)
     .then((r) => r.json())
     .then((resp) => {
       if (!resp.success) {
@@ -5082,7 +7713,7 @@ function _fetchReadinessSection(section, container, renderFn) {
  * @returns {Promise<boolean>} true when all sections were restored from cache
  */
 function _restoreCachedReadinessReport() {
-  return fetch("/cached-result/readiness_report")
+  return fetchWorkspaceDataset("/cached-result/readiness_report")
     .then((r) => r.json())
     .then((resp) => {
       if (
@@ -5249,7 +7880,7 @@ function exportReadinessReportPdf(mode = "scorecard") {
     ? "/readiness-report/pdf?mode=full"
     : "/readiness-report/pdf";
 
-  return fetch(url)
+  return fetchWorkspaceDataset(url)
     .then(async (response) => {
       if (!response.ok) {
         let message = `PDF export failed (${response.status})`;
@@ -5360,15 +7991,13 @@ function _renderReadinessNeedsAttentionPanel(naItems, emptyMessage) {
 /** Readiness metric definitions shown in info-icon tooltips. */
 const _READINESS_METRIC_INFO = {
   feature_profile:
-    "A per-column snapshot of whether each feature is usable for modeling. Combines missingness, cardinality, and value balance into a readiness status (Good / Warning / Poor).",
+    "A per-column snapshot of structural characteristics useful for modeling. Combines missingness, cardinality, and value balance.",
   pct_missing:
     "Share of rows where this feature is missing (null/NaN). High missingness reduces reliability and may require imputation or dropping the column.",
   n_unique:
     "Number of distinct non-missing values. Very low values suggest constants; very high values relative to row count may indicate IDs or free text.",
   pct_dominant:
     "Share of rows taken by the most frequent value (the mode). Values near 100% mean the column is almost constant and usually carries little signal.",
-  profile_status:
-    "Readiness verdict for this feature. Poor: high missingness, constant, or ID-like. Warning: moderate issues. Good: no major issues detected.",
   overall_dq_grade:
     "Average of the data-quality KPIs (completeness, uniqueness, outlier-cleanliness). Higher is better — indicates how clean the dataset is overall.",
   analysis_scope:
@@ -5461,20 +8090,6 @@ function _formatBytes(bytes) {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
-/** Badge HTML for per-feature readiness status. */
-function _profileStatusBadge(status) {
-  const cls = _dqStatusClasses(status);
-  const label =
-    status === "good"
-      ? "Good"
-      : status === "warning"
-        ? "Warning"
-        : status === "poor"
-          ? "Poor"
-          : "—";
-  return `<span class="px-2 py-0.5 rounded text-xs font-medium ${cls.badge}">${label}</span>`;
-}
-
 /**
  * Render the dataset overview: file metadata, KPI tiles, per-feature readiness
  * profile, and collapsible detailed statistics / distributions / histograms.
@@ -5488,12 +8103,6 @@ function renderReadinessDatasetOverview(container, overview) {
   const meta = overview.file_metadata || {};
   const profiles = overview.feature_profiles || [];
   const profileMeta = overview.feature_profiles_meta || {};
-  const statusCounts = profileMeta.status_counts || {};
-  const poorCount =
-    statusCounts.poor ?? profiles.filter((p) => p.status === "poor").length;
-  const warnCount =
-    statusCounts.warning ??
-    profiles.filter((p) => p.status === "warning").length;
 
   // --- File metadata ---
   let html = `
@@ -5510,6 +8119,8 @@ function renderReadinessDatasetOverview(container, overview) {
         <div><span class="text-gray-500 dark:text-gray-400">Other:</span> ${(meta.datetime_count || 0) + (meta.boolean_count || 0)}</div>
       </div>
     </div>`;
+
+  html += excludedColumnsBanner(meta.excluded_columns);
 
   // --- KPI tiles ---
   html += `
@@ -5534,17 +8145,12 @@ function renderReadinessDatasetOverview(container, overview) {
 
   // --- Per-feature readiness profile ---
   html += `
-    <div class="flex items-center justify-between mb-2">
+    <div class="mb-2">
       <p class="text-sm font-semibold text-gray-900 dark:text-white inline-flex items-center">Per-feature readiness profile${_readinessInfoIcon("feature_profile")}</p>
-      <span class="text-xs text-gray-500 dark:text-gray-400">
-        ${poorCount ? `<span class="text-red-600 dark:text-red-400">${poorCount} poor</span>` : ""}
-        ${warnCount ? `${poorCount ? " · " : ""}<span class="text-amber-600 dark:text-amber-400">${warnCount} warning</span>` : ""}
-        ${!poorCount && !warnCount ? "all good" : ""}
-      </span>
     </div>`;
 
   if (profileMeta.truncated) {
-    html += `<p class="text-xs text-gray-500 dark:text-gray-400 mb-2">Showing ${profileMeta.shown.toLocaleString()} of ${profileMeta.total.toLocaleString()} features (prioritized: poor → warning → good).</p>`;
+    html += `<p class="text-xs text-gray-500 dark:text-gray-400 mb-2">Showing ${profileMeta.shown.toLocaleString()} of ${profileMeta.total.toLocaleString()} features.</p>`;
   }
 
   html += `<div class="relative overflow-x-auto rounded-lg shadow-sm mb-4">`;
@@ -5554,7 +8160,6 @@ function renderReadinessDatasetOverview(container, overview) {
   html += _readinessTh("% missing", "pct_missing", true);
   html += _readinessTh("# unique", "n_unique", true);
   html += _readinessTh("% dominant", "pct_dominant", true);
-  html += _readinessTh("Status", "profile_status", false);
   html += `<th class="px-3 py-2">Summary</th>`;
   html += `</tr></thead><tbody>`;
 
@@ -5575,7 +8180,6 @@ function renderReadinessDatasetOverview(container, overview) {
     html += `<td class="px-3 py-2 font-mono text-xs text-right">${fmtProfilePct(p.pct_missing)}</td>`;
     html += `<td class="px-3 py-2 font-mono text-xs text-right">${p.n_unique}</td>`;
     html += `<td class="px-3 py-2 font-mono text-xs text-right">${p.pct_dominant != null ? fmtProfilePct(p.pct_dominant) : "—"}</td>`;
-    html += `<td class="px-3 py-2">${_profileStatusBadge(p.status)}</td>`;
     html += `<td class="px-3 py-2 text-xs text-gray-600 dark:text-gray-300 max-w-xs truncate" title="${escapeHtml(p.summary || "")}">${escapeHtml(p.summary || "—")}</td>`;
     html += `</tr>`;
   });
@@ -5660,7 +8264,7 @@ function renderReadinessDatasetOverview(container, overview) {
     hasHistograms || (vizDeferred && profileNumericalCount > 0);
 
   if ((showCatCharts || showHistograms) && profileMeta.truncated) {
-    detailsInner += `<p class="text-xs text-gray-500 dark:text-gray-400 mb-3">Distribution charts use the same ${profileMeta.shown.toLocaleString()} features shown in the profile table above (prioritized: poor → warning → good).</p>`;
+    detailsInner += `<p class="text-xs text-gray-500 dark:text-gray-400 mb-3">Distribution charts use the same ${profileMeta.shown.toLocaleString()} features shown in the profile table above.</p>`;
   }
 
   if (showCatCharts) {
@@ -5699,7 +8303,7 @@ function renderReadinessDatasetOverview(container, overview) {
       );
     }
     if (hasHistograms) {
-      renderWorkspaceHistograms(
+      renderWorkspaceHistogramsInto(
         overview.histograms,
         "readiness-histograms-inner",
         true,
@@ -5763,6 +8367,11 @@ function renderReadinessDataQuality(container, dq) {
           </div>`;
   });
   html += "</div>";
+
+  const outliersNote = (dq.details || {}).outliers?.note;
+  if (outliersNote) {
+    html += `<p class="text-sm text-gray-500 dark:text-gray-400 mb-4">${escapeHtml(outliersNote)}</p>`;
+  }
 
   // --- Needs attention ---
   const na = dq.needs_attention || {};
@@ -5868,6 +8477,9 @@ function renderReadinessDataQuality(container, dq) {
         "outliers",
         "Outliers by feature",
       );
+    }
+    if (det.outliers.note) {
+      detailsInner += `<p class="text-sm text-gray-500 dark:text-gray-400 mb-4">${escapeHtml(det.outliers.note)}</p>`;
     }
   }
 
@@ -6825,6 +9437,7 @@ function initWorkspace() {
   // Dataset switches (e.g. HDF5) re-run init without a page reload. Drop stale
   // readiness state so the next open fetches the new dataset, not the previous one.
   _readinessReportLoaded = false;
+  _intentRestored = false;
   for (const key of Object.keys(_readinessVizCache)) {
     delete _readinessVizCache[key];
   }
@@ -6852,7 +9465,7 @@ function initWorkspace() {
   Promise.resolve(loadDataOverview()).finally(initTaskDone);
 
   // Populate feature dropdowns via /feature-set (same as metric.js does)
-  fetch("/feature-set", { method: "POST" })
+  fetchWorkspaceDataset("/feature-set", { method: "POST" })
     .then((r) => r.json())
     .then((data) => {
       if (data.success && typeof populateWorkspaceDropdowns === "function") {
@@ -6864,6 +9477,30 @@ function initWorkspace() {
 
   initFileReferenceTargetPicker();
   loadFileReferenceOptions();
+  document
+    .getElementById("variable-unit-search")
+    ?.addEventListener("input", () => {
+      variableUnitPage = 0;
+      renderVariableUnitEditor();
+    });
+  document
+    .getElementById("variable-unit-prev")
+    ?.addEventListener("click", () => {
+      variableUnitPage = Math.max(0, variableUnitPage - 1);
+      renderVariableUnitEditor();
+    });
+  document
+    .getElementById("variable-unit-next")
+    ?.addEventListener("click", () => {
+      variableUnitPage += 1;
+      renderVariableUnitEditor();
+    });
+  document
+    .getElementById("variable-unit-import-file")
+    ?.addEventListener("change", (event) => {
+      importVariableUnitMetadata(event.target.files?.[0]);
+      event.target.value = "";
+    });
 
   // Feature relevance: disable target feature in checkbox lists
   const targetDropdown = document.getElementById(
@@ -6898,6 +9535,90 @@ function initWorkspace() {
     document.getElementById("fairFileLabel"),
     document.getElementById("fairUploadIcon"),
   );
+
+  // Handle intent profile-loader file input UI
+  _wireFairFileInput(
+    document.getElementById("intent-profile-file"),
+    document.getElementById("intentProfileFileLabel"),
+    document.getElementById("intentUploadIcon"),
+  );
+}
+
+// Helper: populate a <select> dropdown
+function fillDropdown(id, features) {
+  const el = document.getElementById(id);
+  if (!el) return;
+  // Keep the first disabled option
+  while (el.options.length > 1) el.remove(1);
+  features.forEach((f) => {
+    const opt = document.createElement("option");
+    opt.value = f;
+    opt.textContent = f;
+    el.appendChild(opt);
+  });
+}
+
+/**
+ * Populate a checkbox container with a compact chip/pill layout.
+ * Includes a select-all toggle. Scrollable when many features.
+ */
+function fillCheckboxContainer(id, features, nameAttr) {
+  const el = document.getElementById(id);
+  if (!el) return;
+  el.innerHTML = "";
+
+  if (features.length === 0) {
+    el.innerHTML =
+      '<p class="text-xs text-gray-400 dark:text-gray-500 py-2">No features available</p>';
+    return;
+  }
+
+  // Wrapper with max-height scroll
+  const wrapper = document.createElement("div");
+  wrapper.className =
+    "border border-gray-200 dark:border-gray-700 rounded-lg p-2 overflow-y-auto overflow-x-hidden";
+  wrapper.style.maxHeight = "300px";
+
+  // Select all / none controls
+  const controls = document.createElement("div");
+  controls.className =
+    "flex items-center gap-3 mb-2 pb-2 border-b border-gray-200 dark:border-gray-700";
+  controls.innerHTML = `
+    <button type="button" class="text-xs text-blue-600 dark:text-blue-400 hover:underline cursor-pointer" onclick="toggleAllCheckboxes(this, '${id}', true)">Select all</button>
+    <button type="button" class="text-xs text-gray-500 dark:text-gray-400 hover:underline cursor-pointer" onclick="toggleAllCheckboxes(this, '${id}', false)">Clear</button>
+    <span class="text-xs text-gray-400 dark:text-gray-500 ml-auto" id="${id}-count">${features.length} features</span>
+  `;
+  wrapper.appendChild(controls);
+
+  // Chip grid
+  const grid = document.createElement("div");
+  grid.className = "flex flex-wrap gap-1.5";
+
+  features.forEach((f) => {
+    const label = document.createElement("label");
+    label.className =
+      "inline-block px-3 py-1.5 rounded-md text-sm cursor-pointer transition-colors border border-gray-200 dark:border-gray-600 hover:border-blue-400 dark:hover:border-blue-500 has-[:checked]:bg-blue-50 has-[:checked]:border-blue-500 has-[:checked]:text-blue-700 dark:has-[:checked]:bg-blue-900/30 dark:has-[:checked]:border-blue-400 dark:has-[:checked]:text-blue-300";
+    label.style.cssText =
+      "max-width: 200px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;";
+    label.title = f;
+
+    const cb = document.createElement("input");
+    cb.type = "checkbox";
+    cb.name = nameAttr;
+    cb.value = f;
+    cb.style.cssText =
+      "width: 14px; height: 14px; min-width: 14px; vertical-align: middle; margin-right: 6px;";
+    cb.className =
+      "shrink-0 text-blue-600 bg-gray-100 border-gray-300 rounded focus:ring-blue-500 dark:focus:ring-blue-600 dark:bg-gray-700 dark:border-gray-600";
+    cb.addEventListener("change", () => updateCheckboxCount(id));
+
+    label.appendChild(cb);
+    label.appendChild(document.createTextNode(f));
+    grid.appendChild(label);
+  });
+
+  wrapper.appendChild(grid);
+  el.appendChild(wrapper);
 }
 
 /**
@@ -6910,83 +9631,6 @@ function populateWorkspaceDropdowns(data) {
   const numFeatures = data.numerical_features || [];
   const classImbalanceFeatures = data.class_imbalance_features || [];
 
-  // Helper: populate a <select> dropdown
-  function fillDropdown(id, features) {
-    const el = document.getElementById(id);
-    if (!el) return;
-    // Keep the first disabled option
-    while (el.options.length > 1) el.remove(1);
-    features.forEach((f) => {
-      const opt = document.createElement("option");
-      opt.value = f;
-      opt.textContent = f;
-      el.appendChild(opt);
-    });
-  }
-
-  /**
-   * Populate a checkbox container with a compact chip/pill layout.
-   * Includes a select-all toggle. Scrollable when many features.
-   */
-  function fillCheckboxContainer(id, features, nameAttr) {
-    const el = document.getElementById(id);
-    if (!el) return;
-    el.innerHTML = "";
-
-    if (features.length === 0) {
-      el.innerHTML =
-        '<p class="text-xs text-gray-400 dark:text-gray-500 py-2">No features available</p>';
-      return;
-    }
-
-    // Wrapper with max-height scroll
-    const wrapper = document.createElement("div");
-    wrapper.className =
-      "border border-gray-200 dark:border-gray-700 rounded-lg p-2 overflow-y-auto overflow-x-hidden";
-    wrapper.style.maxHeight = "300px";
-
-    // Select all / none controls
-    const controls = document.createElement("div");
-    controls.className =
-      "flex items-center gap-3 mb-2 pb-2 border-b border-gray-200 dark:border-gray-700";
-    controls.innerHTML = `
-      <button type="button" class="text-xs text-blue-600 dark:text-blue-400 hover:underline cursor-pointer" onclick="toggleAllCheckboxes(this, '${id}', true)">Select all</button>
-      <button type="button" class="text-xs text-gray-500 dark:text-gray-400 hover:underline cursor-pointer" onclick="toggleAllCheckboxes(this, '${id}', false)">Clear</button>
-      <span class="text-xs text-gray-400 dark:text-gray-500 ml-auto" id="${id}-count">${features.length} features</span>
-    `;
-    wrapper.appendChild(controls);
-
-    // Chip grid
-    const grid = document.createElement("div");
-    grid.className = "flex flex-wrap gap-1.5";
-
-    features.forEach((f) => {
-      const label = document.createElement("label");
-      label.className =
-        "inline-block px-3 py-1.5 rounded-md text-sm cursor-pointer transition-colors border border-gray-200 dark:border-gray-600 hover:border-blue-400 dark:hover:border-blue-500 has-[:checked]:bg-blue-50 has-[:checked]:border-blue-500 has-[:checked]:text-blue-700 dark:has-[:checked]:bg-blue-900/30 dark:has-[:checked]:border-blue-400 dark:has-[:checked]:text-blue-300";
-      label.style.cssText =
-        "max-width: 200px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;";
-      label.title = f;
-
-      const cb = document.createElement("input");
-      cb.type = "checkbox";
-      cb.name = nameAttr;
-      cb.value = f;
-      cb.style.cssText =
-        "width: 14px; height: 14px; min-width: 14px; vertical-align: middle; margin-right: 6px;";
-      cb.className =
-        "shrink-0 text-blue-600 bg-gray-100 border-gray-300 rounded focus:ring-blue-500 dark:focus:ring-blue-600 dark:bg-gray-700 dark:border-gray-600";
-      cb.addEventListener("change", () => updateCheckboxCount(id));
-
-      label.appendChild(cb);
-      label.appendChild(document.createTextNode(f));
-      grid.appendChild(label);
-    });
-
-    wrapper.appendChild(grid);
-    el.appendChild(wrapper);
-  }
-
   // Data Quality (completeness-extras) column pickers
   fillCheckboxContainer(
     "rowLevelCompletenessColumnsCheckbox",
@@ -6998,6 +9642,12 @@ function populateWorkspaceDropdowns(data) {
     allFeatures,
     "features for duplicate detection",
   );
+  const timeFeatures = [...allFeatures, ...(data.datetime_features || [])];
+  activeGroupedColumns = {
+    columns: (data.grouped_columns || timeFeatures).map(String),
+    suggested_time_column: data.suggested_time_column,
+  };
+  refreshGroupedColumnChoices();
   fillDropdown("temporalCompletenessColumnDropdown", allFeatures);
   fillDropdown("nullCountTrendBatchDropdown", allFeatures);
   fillCheckboxContainer(
@@ -7226,7 +9876,7 @@ function requestLLMExplanation(
         // Cache the explanation server-side for restore on panel revisit
         const cacheMetric = _panelCacheMap[activePanel];
         if (cacheMetric) {
-          fetch("/llm/cache-explanation", {
+          fetchWorkspaceDataset("/llm/cache-explanation", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({
@@ -7363,6 +10013,8 @@ function saveLLMSettings() {
     .then((data) => {
       if (data.success) {
         window.AIDRIN_LLM_ENABLED = true;
+        syncIntentNotesVisibility();
+        syncAiBannerVisibility();
         if (statusEl) {
           statusEl.className =
             "mt-3 text-sm text-green-600 dark:text-green-400";
@@ -7391,7 +10043,854 @@ function saveLLMSettings() {
 function disconnectLLM() {
   fetch("/llm/disconnect", { method: "POST" }).then(() => {
     window.AIDRIN_LLM_ENABLED = false;
+    syncIntentNotesVisibility();
+    syncAiBannerVisibility();
     closeLLMSettings();
     showToast("LLM disconnected", "info");
+  });
+}
+
+// ==================== Intent & Recommendations ====================
+
+/**
+ * Open the intent modal once per dataset, from the point where the summary is
+ * genuinely ready. Never called before a dataset exists. This is the only
+ * way the modal opens -- once window.AIDRIN_INTENT_ASKED is set, nothing
+ * reopens it for that dataset.
+ */
+function maybeShowIntentModal() {
+  if (window.AIDRIN_INTENT_ASKED) return;
+  const modal = document.getElementById("intent-modal");
+  if (!modal) return;
+  window.AIDRIN_INTENT_ASKED = true;
+  _prefillIntentModalFromLastPayload();
+  const status = document.getElementById("intent-modal-status");
+  if (status) {
+    status.textContent = "";
+    status.className = "mt-3 text-sm hidden";
+    delete status.dataset.kind;
+  }
+  modal.classList.remove("hidden");
+}
+
+function closeIntentModal() {
+  const modal = document.getElementById("intent-modal");
+  if (modal) modal.classList.add("hidden");
+  _resetCustomProfileOption();
+}
+
+function _selectedIntents(formId) {
+  const form = document.getElementById(formId);
+  if (!form) return [];
+  // "__custom__" (aidrin.intent.CUSTOM_PROFILE_OPTION_VALUE) is the goal
+  // lists' extra "Other / load a custom profile" checkbox -- not a real
+  // intent, just a trigger that reveals the profile file loader (see
+  // toggleCustomProfileOption at the end of this file). It must never reach
+  // /intent/recommend as a selected goal.
+  return Array.from(form.querySelectorAll('input[name="intent"]:checked'))
+    .map((el) => el.value)
+    .filter((value) => value !== "__custom__");
+}
+
+/**
+ * The "Get recommendations" button is always clickable (submitIntent()
+ * handles the empty case with a visible message), so this no longer
+ * disables anything. It only clears a stale VALIDATION message once the
+ * user has made a valid selection, so the warning disappears as soon as
+ * they tick a goal or type a note. An error message (data-kind="error")
+ * must be left alone here — it needs to stay visible until the user starts
+ * another submit, not vanish the instant the promise chain settles.
+ */
+function updateIntentSubmitState() {
+  const notes = (document.getElementById("intent-notes") || {}).value || "";
+  if (_selectedIntents("intent-form").length === 0 && !notes.trim()) return;
+  const status = document.getElementById("intent-modal-status");
+  if (status && status.dataset.kind === "validation") {
+    status.textContent = "";
+    status.className = "mt-3 text-sm hidden";
+    delete status.dataset.kind;
+  }
+}
+
+function skipIntent() {
+  closeIntentModal();
+  fetchWorkspaceDataset("/intent/dismiss", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: "{}",
+  }).catch(() => {});
+}
+
+/**
+ * Ask the server which checks this dataset needs. `source` picks which form
+ * to read: the default (modal, "Get recommendations") reads the intent
+ * modal's #intent-form and reports validation/errors inline in
+ * #intent-modal-status; `source === "change"` instead reads the panel's
+ * inline "Change goal" card (#intent-change-form), which has no status area
+ * of its own, so it reports the same cases via the global toast.
+ */
+function submitIntent(source) {
+  const fromChangeForm = source === "change";
+  const formId = fromChangeForm ? "intent-change-form" : "intent-form";
+  const notesId = fromChangeForm ? "intent-change-notes" : "intent-notes";
+  const intents = _selectedIntents(formId);
+  const notes = ((document.getElementById(notesId) || {}).value || "").trim();
+  const status = fromChangeForm
+    ? null
+    : document.getElementById("intent-modal-status");
+
+  if (intents.length === 0 && !notes) {
+    // The notes box is hidden when no LLM is connected (it feeds only the
+    // AI-enhancement layer -- see syncIntentNotesVisibility() at the end of
+    // this file), so telling the user to "describe your plan in the box" is
+    // both wrong (there is no box) and impossible to satisfy in that case.
+    const message = window.AIDRIN_LLM_ENABLED
+      ? "Select at least one goal above, or describe your plan in the box."
+      : "Select at least one goal above.";
+    if (status) {
+      status.className = "mt-3 text-sm text-yellow-700 dark:text-yellow-400";
+      status.textContent = message;
+      status.dataset.kind = "validation";
+    } else if (typeof showToast === "function") {
+      showToast(message, "error");
+    }
+    return Promise.resolve();
+  }
+
+  // Re-entrancy guard: neither the modal's "Get recommendations" button nor
+  // the panel's "Update recommendations" button (wrapped in withSubmitGuard,
+  // which only guards its own button) stop a second click here from firing
+  // two /intent/recommend requests — each a real LLM call when one is
+  // configured.
+  if (_intentSubmitInFlight) return Promise.resolve();
+  _intentSubmitInFlight = true;
+
+  const submitButton = fromChangeForm
+    ? null
+    : document.getElementById("intent-submit");
+  const busyOverlay = fromChangeForm
+    ? null
+    : document.getElementById("intent-modal-busy");
+  if (submitButton) submitButton.disabled = true;
+  if (status) {
+    status.textContent = "";
+    status.className = "mt-3 text-sm hidden";
+    delete status.dataset.kind;
+  }
+  if (busyOverlay) busyOverlay.classList.remove("hidden");
+
+  return fetchWorkspaceDataset("/intent/recommend", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ intents: intents, notes: notes }),
+  })
+    .then((r) => r.json())
+    .then((data) => {
+      if (data.error) {
+        if (status) {
+          status.className =
+            "mt-3 text-sm text-yellow-700 dark:text-yellow-400";
+          status.textContent = data.error;
+          status.dataset.kind = "error";
+        } else if (typeof showToast === "function") {
+          showToast(data.error, "error");
+        }
+        return;
+      }
+      window.AIDRIN_INTENT_ASKED = true;
+      renderIntentRecommendations(data);
+      if (!fromChangeForm) closeIntentModal();
+      // Cards are already rendered from this response; mark the cache as
+      // restored so showPanel's _restoreIntentFromCache() does not re-fetch
+      // and re-render the same content a second time.
+      _intentRestored = true;
+      showPanel("intent");
+    })
+    .catch((err) => {
+      const message = "Could not load recommendations: " + (err.message || err);
+      if (status) {
+        status.className = "mt-3 text-sm text-yellow-700 dark:text-yellow-400";
+        status.textContent = message;
+        status.dataset.kind = "error";
+      } else if (typeof showToast === "function") {
+        showToast(message, "error");
+      }
+      debugLog("Intent recommendation error:", err);
+    })
+    .finally(() => {
+      _intentSubmitInFlight = false;
+      if (busyOverlay) busyOverlay.classList.add("hidden");
+      // The button is only disabled to guard against a double-submit while
+      // a request is in flight; re-enable it now that it has settled, and
+      // clear any stale validation message in case the user fixed things
+      // up while the request was outstanding.
+      if (submitButton) {
+        submitButton.disabled = false;
+        updateIntentSubmitState();
+      }
+    });
+}
+
+/**
+ * Jump to a recommended metric's panel and, when the checkbox that runs it
+ * is known (aidrin/intent.py CHECKBOX_BY_METRIC), scroll to it and apply a
+ * brief highlight. Called from an inline onclick, so this must never throw:
+ * an absent panel, a renamed checkbox, or a missing wrapper should silently
+ * degrade to "just switch panels".
+ */
+function jumpToMetric(panel, inputName) {
+  showPanel(panel);
+  if (!inputName) return;
+
+  requestAnimationFrame(() => {
+    try {
+      const panelEl = document.getElementById("panel-" + panel);
+      const input = panelEl
+        ? panelEl.querySelector('input[name="' + inputName + '"]')
+        : null;
+      if (!input) return;
+
+      const wrapper =
+        input.closest(".checkboxContainerIndividual") ||
+        input.closest("label") ||
+        input;
+
+      const reduceMotion =
+        typeof window.matchMedia === "function" &&
+        window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+      if (typeof input.scrollIntoView === "function") {
+        input.scrollIntoView({
+          behavior: reduceMotion ? "auto" : "smooth",
+          block: "center",
+        });
+      }
+
+      wrapper.classList.add("intent-metric-highlight");
+      const holdMs = reduceMotion ? 1600 : 1200;
+      setTimeout(() => {
+        wrapper.classList.add("intent-metric-highlight-fade");
+      }, holdMs);
+      setTimeout(
+        () => {
+          wrapper.classList.remove(
+            "intent-metric-highlight",
+            "intent-metric-highlight-fade",
+          );
+        },
+        reduceMotion ? holdMs : holdMs + 1500,
+      );
+    } catch (err) {
+      debugLog("jumpToMetric highlight error:", err);
+    }
+  });
+}
+
+function _intentPriorityBadge(priority) {
+  const isCritical = priority === "critical";
+  const classes = isCritical
+    ? "bg-red-100 text-red-800 dark:bg-red-900/30 dark:text-red-300"
+    : "bg-blue-100 text-blue-800 dark:bg-blue-900/30 dark:text-blue-300";
+  const label = isCritical ? "Critical" : "Recommended";
+  return `<span class="text-[10px] font-semibold uppercase tracking-wide px-2 py-0.5 rounded-full ${classes}">${label}</span>`;
+}
+
+function _intentCardHtml(rec, profileName, allAiSourced) {
+  // When the LLM is the primary recommender, every card is source "ai" --
+  // badging every row is noise once the page-level AI banner already says
+  // the whole list may be AI-generated, so the per-card badge only earns
+  // its place when some other-sourced cards are mixed in (never true today,
+  // since a run is either fully curated, fully AI, or fully profile-based,
+  // but this keeps the badge meaningful if that ever changes).
+  const aiBadge =
+    rec.source === "ai" && !allAiSourced
+      ? '<span class="text-[10px] font-semibold uppercase tracking-wide px-2 py-0.5 rounded-full bg-purple-100 text-purple-700 dark:bg-purple-900/30 dark:text-purple-300">AI suggested</span>'
+      : "";
+  // Goal-derived cards say which goals asked for it ("For: training,
+  // publishing"); cards from a loaded profile instead say which profile
+  // ("From: Custom profile - <name>"), since recommendations_from_profile
+  // always sets reason_intents to []. profileName is escaped inline here.
+  let reasons = "";
+  if ((rec.reason_intents || []).length) {
+    reasons = `<p class="text-xs text-gray-500 dark:text-gray-400 mt-1">For: ${escapeHtml(rec.reason_intents.join(", "))}</p>`;
+  } else if (profileName) {
+    reasons = `<p class="text-xs text-gray-500 dark:text-gray-400 mt-1">From: ${escapeHtml("Custom profile - " + profileName)}</p>`;
+  }
+  return `
+    <div class="border border-gray-200 dark:border-gray-700 rounded-lg p-4">
+      <div class="flex flex-wrap items-center gap-2 mb-1">
+        <h4 class="text-sm font-semibold text-gray-900 dark:text-white">${escapeHtml(rec.display_name)}</h4>
+        ${_intentPriorityBadge(rec.priority)}
+        ${aiBadge}
+        <button type="button" onclick="jumpToMetric('${rec.panel}', ${escapeHtml(JSON.stringify(rec.input_name))})"
+                class="ml-auto text-xs font-medium text-blue-600 dark:text-blue-400 hover:underline">
+          ${escapeHtml(rec.panel_label)} &rarr;
+        </button>
+      </div>
+      <p class="text-sm text-gray-700 dark:text-gray-300 leading-relaxed">${escapeHtml(rec.why)}</p>
+      ${reasons}
+    </div>`;
+}
+
+// Show at most this many critical cards in full; the rest collapse into a
+// compact "also critical" list so a wall of criticals doesn't drown the badge.
+const _INTENT_CRITICAL_CARD_LIMIT = 6;
+
+/**
+ * Compact list for critical recommendations beyond the card limit: display
+ * name plus a jump link only, no rationale paragraph. Reachable without JS
+ * trickery via a native <details> element, and states the overflow count.
+ */
+function _intentCollapsedCriticalHtml(overflow, profileName) {
+  if (!overflow.length) return "";
+  // Kept deliberately compact (no per-item rationale), except a loaded
+  // profile still needs SOME attribution here or an overflowed profile
+  // metric would carry none at all -- goal-derived overflow rows are
+  // unaffected and keep showing nothing extra, as before.
+  const attribution = profileName
+    ? `<div class="text-[10px] text-gray-400 dark:text-gray-500">From: ${escapeHtml("Custom profile - " + profileName)}</div>`
+    : "";
+  const items = overflow
+    .map(
+      (rec) => `
+      <li class="flex items-center justify-between gap-2 py-1">
+        <span class="text-gray-700 dark:text-gray-300">
+          ${escapeHtml(rec.display_name)}
+          ${attribution}
+        </span>
+        <button type="button" onclick="jumpToMetric('${rec.panel}', ${escapeHtml(JSON.stringify(rec.input_name))})"
+                class="shrink-0 text-xs font-medium text-blue-600 dark:text-blue-400 hover:underline">
+          ${escapeHtml(rec.panel_label)} &rarr;
+        </button>
+      </li>`,
+    )
+    .join("");
+  return `
+    <details class="mt-2 border border-gray-200 dark:border-gray-700 rounded-lg px-3 py-2">
+      <summary class="text-sm font-medium text-gray-700 dark:text-gray-300 cursor-pointer">
+        Also critical (${overflow.length} more)
+      </summary>
+      <ul class="mt-1 divide-y divide-gray-100 dark:divide-gray-700">${items}</ul>
+    </details>`;
+}
+
+/** Render the recommendation cards, grouped by priority. */
+function renderIntentRecommendations(data) {
+  _lastIntentPayload = data;
+  const summaryEl = document.getElementById("intent-summary");
+  const cardsEl = document.getElementById("intent-cards");
+  if (!cardsEl) return;
+
+  if (summaryEl) {
+    if (data.profile_name) {
+      summaryEl.innerHTML = `<p class="text-sm text-gray-700 dark:text-gray-300 leading-relaxed">Profile: ${escapeHtml(data.profile_name)}</p>`;
+    } else {
+      summaryEl.innerHTML = data.summary
+        ? `<p class="text-sm text-gray-700 dark:text-gray-300 leading-relaxed">${escapeHtml(data.summary)}</p>`
+        : "";
+    }
+  }
+
+  const recs = data.recommendations || [];
+  const profileName = data.profile_name || "";
+  // Today the LLM is the primary recommender: when it produced this list,
+  // every card is source "ai" (see web/routes/intent.py's
+  // _build_ai_recommendations), so the per-card badge would just repeat
+  // what the page-level AI banner already says. Derive this from the
+  // recommendations themselves, not data.llm_used, so it still degrades
+  // correctly if that ever stops being an all-or-nothing split.
+  const allAiSourced = recs.length > 0 && recs.every((r) => r.source === "ai");
+
+  if (recs.length === 0) {
+    cardsEl.innerHTML =
+      '<p class="text-sm text-gray-500 dark:text-gray-400">No checks matched that goal for this dataset.</p>';
+    return;
+  }
+
+  // Server sorts critical-first, then by how many selected goals agree, then
+  // panel, then metric key — so taking the first N is correct without
+  // re-sorting here.
+  const critical = recs.filter((r) => r.priority === "critical");
+  const rest = recs.filter((r) => r.priority !== "critical");
+  const criticalShown = critical.slice(0, _INTENT_CRITICAL_CARD_LIMIT);
+  const criticalOverflow = critical.slice(_INTENT_CRITICAL_CARD_LIMIT);
+
+  let html = "";
+  if (criticalShown.length) {
+    html +=
+      '<h3 class="text-sm font-semibold text-gray-900 dark:text-white">Check these first</h3>';
+    html += criticalShown
+      .map((rec) => _intentCardHtml(rec, profileName, allAiSourced))
+      .join("");
+    html += _intentCollapsedCriticalHtml(criticalOverflow, profileName);
+  }
+  if (rest.length) {
+    html +=
+      '<h3 class="text-sm font-semibold text-gray-900 dark:text-white pt-2">Worth checking</h3>';
+    html += rest
+      .map((rec) => _intentCardHtml(rec, profileName, allAiSourced))
+      .join("");
+  }
+  cardsEl.innerHTML = html;
+}
+
+/**
+ * Restore a previous recommendation when the panel is reopened.
+ * Deliberately not routed through _panelCacheMap: that path feeds
+ * renderWorkspaceResults(), which expects metric-result shape.
+ */
+function _restoreIntentFromCache() {
+  return fetchWorkspaceDataset("/cached-result/intent")
+    .then((r) => (r.ok ? r.json() : null))
+    .then((resp) => {
+      if (resp && resp.data && resp.data.recommendations) {
+        renderIntentRecommendations(resp.data);
+      } else {
+        // Cache miss (e.g. a dataset switch cleared it): reset to the
+        // template's placeholder rather than leaving the previous dataset's
+        // cards on screen.
+        const summaryEl = document.getElementById("intent-summary");
+        const cardsEl = document.getElementById("intent-cards");
+        if (summaryEl) summaryEl.innerHTML = "";
+        if (cardsEl) {
+          cardsEl.innerHTML =
+            '<p class="text-sm text-gray-500 dark:text-gray-400">' +
+            "No goal selected yet. Use <em>Change goal</em> below to get recommendations." +
+            "</p>";
+        }
+      }
+    })
+    .catch(() => {});
+}
+
+// ==================== Intent Profiles (save / load) ====================
+//
+// A profile is an explicit metric list with priorities, saved to a JSON file
+// the user downloads and later picks back up -- never stored server-side.
+// Mirrors the custom-outlier-rules file pattern in _data_quality.html: read
+// in the browser, never uploaded or saved.
+
+// profile_version is the file-FORMAT compatibility gate the server checks
+// on load (web/routes/intent.py's load_profile()) -- a mismatch is
+// rejected. aidrin_version (set once GET /intent/metrics resolves, below)
+// is provenance only -- which AIDRIN build produced this file -- and is
+// never used to reject a load, so it is fine for it to be missing here if
+// the catalog fetch has not resolved yet.
+const _INTENT_PROFILE_FILE_VERSION = 1;
+
+/**
+ * Two independent load/build flows each carry their own message element --
+ * the modal's loader (#intent-profile-message) and the profile-builder
+ * page's (#profile-builder-message) -- so an error from one never appears
+ * next to the other. elementId defaults to the loader's.
+ */
+function _intentProfileMessage(text, isError, elementId) {
+  const el = document.getElementById(elementId || "intent-profile-message");
+  if (!el) return;
+  if (!text) {
+    el.classList.add("hidden");
+    el.textContent = "";
+    return;
+  }
+  // textContent, not innerHTML: dropped_unknown/dropped_inapplicable entries
+  // echo back user-supplied metric keys from the profile file.
+  el.textContent = text;
+  el.className = isError
+    ? "text-xs text-red-700 dark:text-red-400"
+    : "text-xs text-amber-700 dark:text-amber-300";
+  el.classList.remove("hidden");
+}
+
+function _slugifyIntentProfileName(name) {
+  const slug = (name || "")
+    .toLowerCase()
+    .trim()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "");
+  return slug || "profile";
+}
+
+// The full metric catalog (aidrin.intent.all_metric_keys(), 29 entries) for
+// the profile builder, fetched once from GET /intent/metrics and cached here
+// -- it never changes at runtime, so there is no reason to refetch it every
+// time the editor opens. Grouped-by-panel already, server-side.
+let _intentMetricCatalog = null;
+
+// The running AIDRIN version, from the same GET /intent/metrics response
+// (see aidrin_version there) -- stamped into a saved profile as provenance
+// by saveIntentProfile(). Empty until that first fetch resolves.
+let _intentAidrinVersion = "";
+
+function _fetchIntentMetricCatalog() {
+  if (_intentMetricCatalog) return Promise.resolve(_intentMetricCatalog);
+  return fetch("/intent/metrics")
+    .then((r) => r.json())
+    .then((data) => {
+      _intentMetricCatalog = data.metrics || [];
+      _intentAidrinVersion = data.aidrin_version || "";
+      return _intentMetricCatalog;
+    });
+}
+
+/**
+ * One row of the profile builder: a canonical flat material-checkbox (input,
+ * then .checkmark, then the label text, as direct children -- matching every
+ * other checkbox in this app, see _data_quality.html/_fairness.html) plus a
+ * priority <select>, the same per-metric control idiom already used for
+ * dropdown choices elsewhere (e.g. the frequency/target selects in
+ * _data_quality.html and _privacy_preservation.html). Neither element is
+ * inside a .checkboxContainer/.checkboxContainerIndividual ancestor, so
+ * main.js's toggleValue() never touches it.
+ */
+function _intentProfileRowHtml(metric, currentPriority) {
+  const checked = currentPriority ? "checked" : "";
+  const priority = currentPriority || "recommended";
+  // The description is shown in-flow behind a <details> toggle (same idiom
+  // as _intentCollapsedCriticalHtml below) rather than the hover .info-icon
+  // tooltip used elsewhere: this list sits inside a scroll container, and a
+  // tooltip that opens with `position: absolute; left: 100%` gets clipped
+  // and appears to flicker there (it cannot escape an overflow:auto
+  // ancestor). The <details> is a sibling of the row div, not nested inside
+  // it, so it never interferes with the checkbox/select this row's own
+  // querySelector calls (saveIntentProfile, _updateIntentProfileSelectedCount)
+  // look for, and expanding it only pushes rows below it down -- it never
+  // shifts rows above.
+  return `
+    <div class="intent-profile-row flex items-center justify-between gap-2 py-1" data-metric="${escapeHtml(metric.metric)}">
+      <label class="material-checkbox min-w-0 flex-1">
+        <input type="checkbox" ${checked} onchange="_updateIntentProfileSelectedCount()" />
+        <span class="checkmark"></span>
+        <span class="truncate">${escapeHtml(metric.display_name)}</span>
+      </label>
+      <select class="shrink-0 text-xs rounded-lg border border-gray-300 bg-white px-1.5 py-1 text-gray-700 dark:border-gray-600 dark:bg-gray-700 dark:text-gray-200">
+        <option value="recommended"${priority === "recommended" ? " selected" : ""}>Recommended</option>
+        <option value="critical"${priority === "critical" ? " selected" : ""}>Critical</option>
+      </select>
+    </div>
+    <details class="ml-7 -mt-0.5 mb-1">
+      <summary class="text-xs text-gray-500 dark:text-gray-400 cursor-pointer">What does this check?</summary>
+      <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">${escapeHtml(metric.description || "")}</p>
+    </details>`;
+}
+
+/** Every metric, grouped by panel with a small heading per group (matching
+ * the sub-heading style already used inside a panel, e.g. "Custom criteria
+ * rules" in _data_quality.html). Relies on the server having already sorted
+ * the catalog so same-panel entries are contiguous. */
+function _intentProfileRowsHtml(catalog, currentByMetric) {
+  let html = "";
+  let lastPanelLabel = null;
+  catalog.forEach((metric) => {
+    if (metric.panel_label !== lastPanelLabel) {
+      const spacing = lastPanelLabel === null ? "" : "pt-3";
+      html += `<h4 class="text-sm font-semibold text-gray-900 dark:text-white ${spacing}">${escapeHtml(metric.panel_label)}</h4>`;
+      lastPanelLabel = metric.panel_label;
+    }
+    html += _intentProfileRowHtml(metric, currentByMetric[metric.metric]);
+  });
+  return html;
+}
+
+function _updateIntentProfileSelectedCount() {
+  const countEl = document.getElementById("profile-builder-selected-count");
+  const rowsEl = document.getElementById("profile-builder-rows");
+  if (!countEl || !rowsEl) return;
+  const n = rowsEl.querySelectorAll('input[type="checkbox"]:checked').length;
+  countEl.textContent = `${n} ${n === 1 ? "metric" : "metrics"} selected`;
+}
+
+/**
+ * Open the profile builder page (_panels/_profile_builder.html) over every
+ * recommendable metric, not just the currently rendered recommendations
+ * kept in _lastIntentPayload by renderIntentRecommendations: metrics
+ * already recommended start ticked with their existing priority, everything
+ * else starts unticked so the user can add to the profile, not just pare it
+ * down. When there are no recommendations yet (nothing has been submitted
+ * this dataset), _lastIntentPayload is null and every row starts unticked
+ * -- a blank slate. Reached only from the "Build profile" button in the
+ * Intent panel's "Change goal" card -- this page has no sidebar entry.
+ */
+function openProfileBuilder() {
+  showPanel("profile-builder");
+
+  const nameInput = document.getElementById("profile-builder-name");
+  const rowsEl = document.getElementById("profile-builder-rows");
+  const countEl = document.getElementById("profile-builder-selected-count");
+  if (!nameInput || !rowsEl || !countEl) return;
+
+  _intentProfileMessage("", false, "profile-builder-message");
+  const currentByMetric = {};
+  ((_lastIntentPayload && _lastIntentPayload.recommendations) || []).forEach(
+    (rec) => {
+      currentByMetric[rec.metric] = rec.priority;
+    },
+  );
+  const defaultName =
+    (_lastIntentPayload && _lastIntentPayload.profile_name) || "";
+  nameInput.value = defaultName;
+  countEl.textContent = "Loading metrics…";
+  rowsEl.innerHTML = "";
+
+  _fetchIntentMetricCatalog()
+    .then((catalog) => {
+      if (!catalog.length) {
+        rowsEl.innerHTML =
+          '<p class="text-xs text-red-700 dark:text-red-400">Could not load the metric list.</p>';
+        return;
+      }
+      rowsEl.innerHTML = _intentProfileRowsHtml(catalog, currentByMetric);
+      _updateIntentProfileSelectedCount();
+    })
+    .catch(() => {
+      rowsEl.innerHTML =
+        '<p class="text-xs text-red-700 dark:text-red-400">Could not load the metric list.</p>';
+    });
+}
+
+/** Collect the ticked rows from the profile-builder page and trigger a JSON download. */
+function saveIntentProfile() {
+  const rowsEl = document.getElementById("profile-builder-rows");
+  if (!rowsEl) return;
+
+  const critical = [];
+  const recommended = [];
+  Array.from(rowsEl.querySelectorAll(".intent-profile-row")).forEach((row) => {
+    const checkbox = row.querySelector('input[type="checkbox"]');
+    const metric = row.dataset.metric;
+    if (!checkbox || !checkbox.checked || !metric) return;
+    const select = row.querySelector("select");
+    const priority =
+      select && select.value === "critical" ? "critical" : "recommended";
+    (priority === "critical" ? critical : recommended).push(metric);
+  });
+
+  if (critical.length === 0 && recommended.length === 0) {
+    _intentProfileMessage(
+      "Select at least one metric to save.",
+      true,
+      "profile-builder-message",
+    );
+    return;
+  }
+
+  const nameInput = document.getElementById("profile-builder-name");
+  const name = ((nameInput && nameInput.value) || "").trim().slice(0, 80);
+
+  const profile = {
+    // profile_version: can the server still read this file shape (a
+    // mismatch is rejected). aidrin_version: which AIDRIN build produced
+    // it -- informational provenance only, never a rejection reason, so it
+    // is simply omitted (JSON.stringify drops undefined values) if the
+    // /intent/metrics fetch has not resolved yet.
+    profile_version: _INTENT_PROFILE_FILE_VERSION,
+    aidrin_version: _intentAidrinVersion || undefined,
+    name: name || "Untitled profile",
+    critical: critical,
+    recommended: recommended,
+  };
+
+  const blob = new Blob([JSON.stringify(profile, null, 2)], {
+    type: "application/json",
+  });
+  const link = document.createElement("a");
+  link.href = URL.createObjectURL(blob);
+  link.download = `${_slugifyIntentProfileName(name)}.aidrin-profile.json`;
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+  URL.revokeObjectURL(link.href);
+
+  _intentProfileMessage("", false, "profile-builder-message");
+}
+
+/**
+ * Read a profile JSON file chosen by the user (never uploaded), POST it to
+ * /intent/profile, and render whatever comes back. Three failure modes are
+ * handled distinctly and visibly: an unreadable file, invalid JSON, and a
+ * 400 from the server. The input is reset in every case so re-picking the
+ * same file fires the change event again.
+ */
+function loadIntentProfile(inputEl) {
+  const file = inputEl && inputEl.files && inputEl.files[0];
+  if (!file) return;
+
+  const reader = new FileReader();
+  reader.onerror = () => {
+    _intentProfileMessage("Could not read the profile file.", true);
+    inputEl.value = "";
+  };
+  reader.onload = () => {
+    let profile;
+    try {
+      profile = JSON.parse(reader.result);
+    } catch (error) {
+      _intentProfileMessage("The profile file must contain valid JSON.", true);
+      inputEl.value = "";
+      return;
+    }
+
+    fetchWorkspaceDataset("/intent/profile", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(profile),
+    })
+      .then((response) =>
+        response.json().then((data) => ({ ok: response.ok, data })),
+      )
+      .then(({ ok, data }) => {
+        if (!ok) {
+          _intentProfileMessage(
+            data.error || "The server rejected this profile.",
+            true,
+          );
+          return;
+        }
+        renderIntentRecommendations(data);
+        showPanel("intent");
+
+        const notes = [];
+        const unknown = data.dropped_unknown || [];
+        const inapplicable = data.dropped_inapplicable || [];
+        if (unknown.length) {
+          notes.push(
+            `${unknown.length} ${unknown.length === 1 ? "entry was" : "entries were"} not recognised: ${unknown.join(", ")}`,
+          );
+        }
+        if (inapplicable.length) {
+          notes.push(
+            `${inapplicable.length} ${inapplicable.length === 1 ? "check does" : "checks do"} not apply to this dataset: ${inapplicable.join(", ")}`,
+          );
+        }
+        // aidrin_version is informational provenance only (see
+        // web/routes/intent.py's load_profile()): a mismatch is surfaced
+        // here as the same mild, non-blocking note as the two cases above,
+        // never as an error, and this is silently skipped when the field
+        // is absent (profiles saved before it existed).
+        if (data.profile_aidrin_version_note) {
+          notes.push(data.profile_aidrin_version_note);
+        }
+        _intentProfileMessage(notes.join(" "), false);
+        if (typeof showToast === "function") {
+          showToast("Loaded profile: " + data.profile_name, "success");
+        }
+      })
+      .catch((error) => {
+        _intentProfileMessage(
+          "Could not load the profile: " + (error.message || error),
+          true,
+        );
+        debugLog("Intent profile load error:", error);
+      })
+      .finally(() => {
+        inputEl.value = "";
+      });
+  };
+  reader.readAsText(file);
+}
+
+// ================ Intent goal list: "Other / custom profile" ================
+//
+// The intent modal's goal list carries an eighth, hard-coded checkbox --
+// "Other / load a custom profile" -- alongside the seven real intents. It is
+// not a real intent key (see _selectedIntents' filter above and
+// aidrin.intent.CUSTOM_PROFILE_OPTION_VALUE); ticking it reveals
+// #intent-modal-custom-slot, which holds only the JSON file loader -- the
+// modal is the sole place a saved profile can be loaded from. Building a
+// profile lives on the standalone profile-builder page instead
+// (openProfileBuilder() above), never in the modal.
+
+/** Show or hide #intent-modal-custom-slot. Safe to call even if it is absent. */
+function toggleCustomProfileOption(checked) {
+  const slot = document.getElementById("intent-modal-custom-slot");
+  if (!slot) return;
+  slot.classList.toggle("hidden", !checked);
+}
+
+/** Defensive cleanup: uncheck "Other" in the intent form and hide its slot,
+ * so closing the modal never leaves the loader visible under a checkbox
+ * that is no longer ticked. */
+function _resetCustomProfileOption() {
+  const form = document.getElementById("intent-form");
+  const checkbox = form
+    ? form.querySelector('input[name="intent"][value="__custom__"]')
+    : null;
+  if (checkbox) checkbox.checked = false;
+  toggleCustomProfileOption(false);
+}
+
+/**
+ * Prefill the intent modal from whatever the panel is currently showing
+ * (_lastIntentPayload, set by renderIntentRecommendations): tick the goals
+ * that produced the current recommendations, restore the notes text, and if
+ * the current result came from a loaded profile, tick "Other / load a
+ * custom profile" too. A first-ever open has no payload yet, so every field
+ * is left at its blank-slate default.
+ */
+function _prefillIntentModalFromLastPayload() {
+  const form = document.getElementById("intent-form");
+  if (!form) return;
+
+  const payload = _lastIntentPayload;
+  const intents = (payload && payload.intents) || [];
+  const isFromProfile = !!(payload && payload.profile_name);
+
+  form.querySelectorAll('input[name="intent"]').forEach((checkbox) => {
+    checkbox.checked =
+      checkbox.value === "__custom__"
+        ? isFromProfile
+        : intents.indexOf(checkbox.value) !== -1;
+  });
+
+  const notes = document.getElementById("intent-notes");
+  if (notes) notes.value = (payload && payload.notes) || "";
+
+  toggleCustomProfileOption(isFromProfile);
+  updateIntentSubmitState();
+}
+
+// ================ Intent notes: hide when no LLM is connected ================
+//
+// The intent modal's and the "Change goal" card's "Anything else we should
+// know?" textareas feed only web.llm.recommend_for_intent (see
+// web/routes/intent.py's recommend()): with no LLM configured, notes are
+// accepted by the server but never read by anything, so showing the field
+// is misleading. Both templates render two mutually exclusive siblings for
+// this -- an ".intent-notes-field" wrapper around the textarea and an
+// ".intent-notes-llm-notice" pointing at the AI Explanation Settings modal
+// -- and this toggles between them from the one flag the rest of the app
+// already uses for "is an LLM connected", window.AIDRIN_LLM_ENABLED (set at
+// page load from llm_available/llm_configured, and flipped at runtime by
+// saveLLMSettings()/disconnectLLM() with no reload).
+
+/**
+ * Show the notes field(s) when an LLM is connected, otherwise show the
+ * "connect an AI" notice in their place. Called once at page load (see
+ * inspector.html) and again whenever window.AIDRIN_LLM_ENABLED changes, so a
+ * user who connects an LLM mid-session sees the field appear without
+ * reloading.
+ */
+/**
+ * Show/hide the fixed AI banner and keep #main-content's top padding matched to
+ * it, so connecting or disconnecting a provider does not require a reload and
+ * never leaves the first panel tucked under the banner.
+ */
+function syncAiBannerVisibility() {
+  const enabled = !!window.AIDRIN_LLM_ENABLED;
+  const banner = document.getElementById("ai-enabled-banner");
+  if (banner) banner.classList.toggle("hidden", !enabled);
+  const main = document.getElementById("main-content");
+  if (main) {
+    main.classList.toggle("pt-[5.75rem]", enabled);
+    main.classList.toggle("pt-14", !enabled);
+  }
+}
+
+function syncIntentNotesVisibility() {
+  const enabled = !!window.AIDRIN_LLM_ENABLED;
+  document.querySelectorAll(".intent-notes-field").forEach((el) => {
+    el.classList.toggle("hidden", !enabled);
+  });
+  document.querySelectorAll(".intent-notes-llm-notice").forEach((el) => {
+    el.classList.toggle("hidden", enabled);
   });
 }

@@ -48,7 +48,9 @@ The one exception is ``aidrin remote batch``: ``config.yaml`` is a path on
 endpoint.
 
 Exit codes match the local commands: a run that fails on the endpoint prints
-the error on stderr and exits 1, leaving stdout empty.
+the error on stderr and exits 1. Unlike a local failed run, it leaves stdout
+empty and does not write the ``-o`` file, so a script that reads ``-o`` after a
+remote failure must handle the file being absent.
 
 One output shape does differ. When a batch config sets ``save_images: true``,
 a local run writes the image files and then strips the visualization keys from
@@ -114,7 +116,7 @@ it exits with an error.
 Limitations
 -----------
 
-* Custom metrics, remedies, and the agentic pipeline are local-only.
+* Custom metrics, remedies, the agentic pipeline, ``aidrin inventory``, and ``aidrin fair`` are local-only.
 * Images are off by default. Results are capped near 10 MB, so visualization
   payloads are stripped on the endpoint unless a batch config asks for images
   with ``save_images: true``.
