@@ -18,7 +18,9 @@ def outliers(self: Task, file_info, include_visualization=True):
 
     For each numerical column, computes the inter-quartile range (IQR) and
     flags values below ``Q1 - 1.5*IQR`` or above ``Q3 + 1.5*IQR`` as
-    outliers.  Columns with zero IQR (no variability) receive a score of 0.
+    outliers.  Columns with zero IQR receive a score of 0. If their
+    non-null values vary, they are reported separately because outlier
+    detection was skipped.
     Numerical columns with no values at all have no defined score; they are
     left out of the scores and listed under ``"Columns without values"``.
     An overall outlier score is the mean across all column scores.  A bar-chart
@@ -37,6 +39,8 @@ def outliers(self: Task, file_info, include_visualization=True):
         where each per-column score is the proportion of outliers in ``[0, 1]``.
         ``"Columns without values"`` (list of names) is present only when some
         numerical column is entirely empty.
+        ``"Nonconstant columns with zero IQR"`` is present only when at least
+        one zero-IQR column has distinct non-null values.
         Returns ``{"Error": str}`` if no numerical columns are found, or if none
         of them has any values.
     """
@@ -58,6 +62,7 @@ def outliers(self: Task, file_info, include_visualization=True):
 
             proportions_dict = {}
             columns_without_values = []
+            nonconstant_zero_iqr_columns = []
 
             # Process each column separately
             for col in numerical_columns.columns:
@@ -75,7 +80,10 @@ def outliers(self: Task, file_info, include_visualization=True):
                 IQR = q3 - q1
 
                 if IQR == 0:
-                    proportions_dict[col] = 0.0  # no variability, no outliers
+                    # Identical quartiles do not imply that every value is equal.
+                    if (series != series.iloc[0]).any():
+                        nonconstant_zero_iqr_columns.append(str(col))
+                    proportions_dict[col] = 0.0
                     continue
 
                 # Identify outliers using IQR
@@ -97,6 +105,8 @@ def outliers(self: Task, file_info, include_visualization=True):
             out_dict["Outlier scores"] = proportions_dict
             if columns_without_values:
                 out_dict["Columns without values"] = columns_without_values
+            if nonconstant_zero_iqr_columns:
+                out_dict["Nonconstant columns with zero IQR"] = nonconstant_zero_iqr_columns
 
             # Create bar chart for feature-level outlier proportions only
             feature_scores = {
