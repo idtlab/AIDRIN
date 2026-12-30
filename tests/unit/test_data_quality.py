@@ -248,6 +248,58 @@ class TestOutliers(unittest.TestCase):
         score = result["Outlier scores"]["const"]
         self.assertAlmostEqual(score, 0.0)
 
+    def test_nonconstant_zero_iqr_column(self):
+        """Keep the zero score but report that the column varies."""
+        fi = _write_csv(pd.DataFrame({"value": [10] * 7 + [10000]}))
+        self.addCleanup(_clean, fi[0])
+        result = outliers.apply(args=(fi,), kwargs={"include_visualization": False}).get()
+
+        self.assertNotIn("Error", result)
+        self.assertEqual(result["Nonconstant columns with zero IQR"], ["value"])
+        scores = result["Outlier scores"]
+        self.assertAlmostEqual(scores["value"], 0.0)
+        self.assertAlmostEqual(scores["Overall outlier score"], 0.0)
+
+    def test_zero_iqr_diagnostic_absent_when_no_columns_qualify(self):
+        """Omit the diagnostic for constant and positive-IQR columns."""
+        df = pd.DataFrame({
+            "constant": [5] * 8,
+            "spread": [1, 2, 3, 4, 5, 6, 7, 100],
+        })
+        fi = _write_csv(df)
+        self.addCleanup(_clean, fi[0])
+        result = outliers.apply(args=(fi,), kwargs={"include_visualization": False}).get()
+
+        self.assertNotIn("Error", result)
+        self.assertNotIn("Nonconstant columns with zero IQR", result)
+        scores = result["Outlier scores"]
+        self.assertAlmostEqual(scores["constant"], 0.0)
+        self.assertAlmostEqual(scores["spread"], 1 / 8)
+        self.assertAlmostEqual(scores["Overall outlier score"], 1 / 16)
+
+    def test_zero_iqr_diagnostic_with_mixed_columns(self):
+        """Report affected columns and keep empty columns separate."""
+        df = pd.DataFrame({
+            "extreme": [10000] + [10] * 6 + [np.nan],
+            "binary": [0] * 7 + [1],
+            "constant": [5] * 8,
+            "spread": [1, 2, 3, 4, 5, 6, 7, 100],
+            "empty": [np.nan] * 8,
+        })
+        fi = _write_csv(df)
+        self.addCleanup(_clean, fi[0])
+        result = outliers.apply(args=(fi,), kwargs={"include_visualization": False}).get()
+
+        self.assertNotIn("Error", result)
+        self.assertCountEqual(result["Nonconstant columns with zero IQR"], ["extreme", "binary"])
+        self.assertEqual(result["Columns without values"], ["empty"])
+        scores = result["Outlier scores"]
+        self.assertNotIn("empty", scores)
+        for column in ("extreme", "binary", "constant"):
+            self.assertAlmostEqual(scores[column], 0.0)
+        self.assertAlmostEqual(scores["spread"], 1 / 8)
+        self.assertAlmostEqual(scores["Overall outlier score"], 1 / 32)
+
     def test_multiple_numerical_columns(self):
         df = pd.DataFrame({
             "a": [1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
