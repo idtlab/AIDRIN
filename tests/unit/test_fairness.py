@@ -254,6 +254,41 @@ class TestStatisticalRates(unittest.TestCase):
         self.assertIn("TSD scores", result)
         self.assertIn("Statistical Rate Visualization", result)
 
+    def test_no_complete_pairs_returns_error_without_plot(self):
+        # Both columns have data, but never on the same row.
+        df = pd.DataFrame({
+            "outcome": [1, 0, np.nan, np.nan],
+            "group": [None, None, "A", "B"],
+        })
+        fi = _write_csv(df)
+        self.addCleanup(_clean, fi[0])
+        for visualize in (False, True):
+            with self.subTest(include_visualization=visualize):
+                result = calculate_statistical_rates.apply(
+                    args=("outcome", "group", fi),
+                    kwargs={"include_visualization": visualize},
+                ).get()
+                self.assertEqual(result, {
+                    "Error": "No rows have both a target value and a sensitive attribute value.",
+                })
+
+    def test_partial_pairs_only_use_complete_rows(self):
+        df = pd.DataFrame({
+            "outcome": ["yes", "no", "yes", None, "no"],
+            "group": ["A", "A", "B", "B", None],
+        })
+        fi = _write_csv(df)
+        self.addCleanup(_clean, fi[0])
+        result = calculate_statistical_rates.apply(
+            args=("outcome", "group", fi),
+            kwargs={"include_visualization": False},
+        ).get()
+        self.assertEqual(result["Statistical Rates"], {
+            "A": {"yes": 0.5, "no": 0.5},
+            "B": {"yes": 1.0, "no": 0.0},
+        })
+        self.assertEqual(result["TSD scores"], {"yes": 0.25, "no": 0.25})
+
     def test_balanced_groups_low_tsd(self):
         # Both gender groups have 50/50 outcome → TSD ≈ 0
         fi = _write_csv(self.df)
