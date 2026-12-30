@@ -19,6 +19,7 @@ import pytest
 import tables
 
 from aidrin.file_handling.hdf5_pickle_guard import (
+    _PICKLE_NOT_ALLOWED,
     UnsafeHDF5Attribute,
     _RestrictedPickleModule,
     install,
@@ -95,6 +96,16 @@ def test_unpickler_refuses_disallowed_global():
     payload = pickle.dumps(_Payload("/tmp/never"))
     with pytest.raises(UnsafeHDF5Attribute):
         _RestrictedPickleModule.loads(payload)
+
+
+def test_loads_accepts_pytables_allow_pickle_flag():
+    """PyTables >= 3.12 calls ``loads(data, allow_pickle=...)``; a refusal must stand."""
+    payload = pickle.dumps(frozenset({1, 2}))
+    assert _RestrictedPickleModule.loads(payload, allow_pickle=True) == frozenset({1, 2})
+    with pytest.raises(_PICKLE_NOT_ALLOWED):
+        _RestrictedPickleModule.loads(payload, allow_pickle=False)
+    with pytest.raises(UnsafeHDF5Attribute):
+        _RestrictedPickleModule.loads(pickle.dumps(_Payload("/tmp/never")), allow_pickle=True)
 
 
 def test_unpickler_refuses_dotted_global():

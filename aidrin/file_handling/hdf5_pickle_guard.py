@@ -7,9 +7,9 @@ metadata attribute of an untrusted ``.h5`` file therefore executes whatever
 the file's author put there (CVE-2026-134019, GHSA-3r7g-mq96-7hhc, critical).
 AIDRIN reads uploaded datasets, so every HDF5 read is an untrusted read.
 
-PyTables 3.11.1 is the newest release and has no opt-out; 3.12 is expected to
-add ``allow_pickle=False``/``tables.parameters.ALLOW_PICKLE``, still defaulting
-to on. Until then we replace the unpickler used for attributes with one that
+PyTables before 3.12 has no opt-out; 3.12 added ``allow_pickle``/
+``tables.parameters.ALLOW_PICKLE`` but still defaults to on. So we replace the
+unpickler used for attributes with one that
 only reconstructs the handful of types pandas actually round-trips through
 attributes (timezones, date offsets, numpy scalars, PyTables filters).
 Anything else raises instead of being constructed.
@@ -27,6 +27,11 @@ import zoneinfo
 import pandas as pd
 import tables.atom
 import tables.attributeset
+import tables.exceptions
+
+# What PyTables >= 3.12 raises when a file refuses unpickling; older releases
+# have no such setting, so fall back to the generic unpickling error.
+_PICKLE_NOT_ALLOWED = getattr(tables.exceptions, "PickleNotAllowedError", pickle.UnpicklingError)
 
 # Exact (module, name) pairs that may be reconstructed. Besides value types
 # this holds the few reconstructor functions pickle itself needs.
@@ -177,7 +182,11 @@ class _RestrictedPickleModule:
     dumps = staticmethod(pickle.dumps)
 
     @staticmethod
-    def loads(data, **kwargs):
+    def loads(data, /, *, allow_pickle=True, **kwargs):
+        # PyTables >= 3.12 passes the file's ALLOW_PICKLE setting, which the
+        # stdlib unpickler does not accept. Honor a refusal, never widen it.
+        if not allow_pickle:
+            raise _PICKLE_NOT_ALLOWED("automatic unpickling is disabled for this HDF5 file")
         return _RestrictedUnpickler(io.BytesIO(data), **kwargs).load()
 
 
