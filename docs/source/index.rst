@@ -120,6 +120,7 @@ Four Ways to Use AIDRIN
    :maxdepth: 2
    :caption: Integrations
 
+   dependencies
    aidrin_skill
    mlflow_tracking
    genesis_mission

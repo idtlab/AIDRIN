@@ -18,6 +18,6 @@ There are four ways to use it:
 - **Python library**: `pip install aidrin`, for notebooks and scripts.
 - **Claude Code**: an MCP server (`aidrin-mcp`) and skill, to assess datasets in plain language. Install with `/plugin install aidrin --marketplace idtlab/AIDRIN`.
 
-For installation, usage, and contribution guidelines, please refer to the [AIDRIN documentation](https://aidrin.readthedocs.io/en/latest/).
+For installation, usage, and contribution guidelines, please refer to the [AIDRIN documentation](https://aidrin.readthedocs.io/en/latest/). The [dependency table](https://github.com/idtlab/AIDRIN/blob/develop/docs/source/dependencies.rst) lists what each integration and feature needs.
 
 Please read our [Code of Conduct](./CODE_OF_CONDUCT.md) before contributing.
