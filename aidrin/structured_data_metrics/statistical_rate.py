@@ -30,6 +30,9 @@ def calculate_statistical_rates(
             subset=[y_true_column, sensitive_attribute_column]
         )
 
+        if dataframe_cleaned.empty:
+            return {"Error": "No rows have both a target value and a sensitive attribute value."}
+
         # Extract unique sensitive attribute values and class labels
         unique_sensitive_values = dataframe_cleaned[sensitive_attribute_column].unique()
         unique_class_labels = dataframe_cleaned[y_true_column].unique()
