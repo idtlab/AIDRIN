@@ -1157,3 +1157,58 @@ def test_globus_submit_rejects_file_type_not_offered_for_globus(client, monkeypa
     for file_type in (".zarr", ".xls, .xlsb, .xlsx, .xlsm"):
         assert client.post("/globus/submit", json={**_submission(), "file_type": file_type}).status_code == 200
     assert len(submitted) == 2
+
+
+@pytest.mark.skipif(not is_globus_available(), reason="globus SDK not installed")
+def test_globus_submit_passes_zarr_selected_keys_and_reuses_them(client, monkeypatch):
+    """The array choice reaches the worker and is reused by later metrics for the same store."""
+    _authenticate(client)
+    submitted = []
+    monkeypatch.setattr(globus_routes, "get_compute_client", lambda _tokens: object())
+    monkeypatch.setattr(globus_routes, "check_endpoint_compatibility", lambda *_args: _compatibility_report())
+    monkeypatch.setattr(globus_routes, "submit_metric", lambda *args, **kwargs: submitted.append(kwargs) or "task-id")
+    store = {**_submission(), "file_path": "/remote/store.zarr", "file_name": "store.zarr", "file_type": ".zarr"}
+
+    first = client.post("/globus/submit", json={**store, "params": {"selected_keys": ["a/x", " a/y "]}})
+    later = client.post("/globus/submit", json={**store, "metric_name": "outliers"})
+    assert first.status_code == later.status_code == 200
+    assert submitted[0]["selected_keys"] == ["a/x", "a/y"]
+    assert submitted[1]["selected_keys"] == ["a/x", "a/y"]
+
+    # An empty list clears the choice, and a different store never inherits it.
+    client.post("/globus/submit", json={**store, "params": {"selected_keys": []}})
+    client.post("/globus/submit", json={**store, "metric_name": "outliers"})
+    assert "selected_keys" not in submitted[2]
+    assert "selected_keys" not in submitted[3]
+    client.post("/globus/submit", json={**store, "params": {"selected_keys": ["a/x"]}})
+    client.post("/globus/submit", json={**store, "file_path": "/remote/other.zarr", "metric_name": "outliers"})
+    assert "selected_keys" not in submitted[5]
+
+
+@pytest.mark.skipif(not is_globus_available(), reason="globus SDK not installed")
+def test_globus_submit_rejects_invalid_selected_keys(client, monkeypatch):
+    _authenticate(client)
+    submitted = []
+    monkeypatch.setattr(globus_routes, "get_compute_client", lambda _tokens: object())
+    monkeypatch.setattr(globus_routes, "check_endpoint_compatibility", lambda *_args: _compatibility_report())
+    monkeypatch.setattr(globus_routes, "submit_metric", lambda *args, **kwargs: submitted.append(kwargs) or "task-id")
+    store = {**_submission(), "file_path": "/remote/store.zarr", "file_name": "store.zarr", "file_type": ".zarr"}
+
+    for bad in ("a/x", ["a/x", 3], ["", "a/x"], [{"a": 1}], ["k"] * (globus_routes.MAX_SELECTED_KEYS + 1)):
+        response = client.post("/globus/submit", json={**store, "params": {"selected_keys": bad}})
+        assert response.status_code == 400
+        assert "selected_keys" in response.get_json()["error"]
+    assert submitted == []
+
+
+@pytest.mark.skipif(not is_globus_available(), reason="globus SDK not installed")
+def test_globus_submit_ignores_selected_keys_for_other_file_types(client, monkeypatch):
+    _authenticate(client)
+    submitted = []
+    monkeypatch.setattr(globus_routes, "get_compute_client", lambda _tokens: object())
+    monkeypatch.setattr(globus_routes, "check_endpoint_compatibility", lambda *_args: _compatibility_report())
+    monkeypatch.setattr(globus_routes, "submit_metric", lambda *args, **kwargs: submitted.append(kwargs) or "task-id")
+
+    response = client.post("/globus/submit", json=_submission(params={"selected_keys": ["a"]}))
+    assert response.status_code == 200
+    assert "selected_keys" not in submitted[0]
