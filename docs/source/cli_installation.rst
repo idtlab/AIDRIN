@@ -10,6 +10,8 @@ scripted pipelines, CI workflows, and automated data quality checks.
 
 For web application installation, see the :ref:`web_installation` page.
 
+For the packages and external services needed by each feature, see :ref:`dependencies`.
+
 ----
 
 Install from Source

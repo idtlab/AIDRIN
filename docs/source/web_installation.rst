@@ -23,6 +23,8 @@ terminal, see :ref:`cli_installation`.
    ``ModuleNotFoundError: No module named 'web'``. Install from source to run
    the web application.
 
+For the packages and external services needed by each feature, see :ref:`dependencies`.
+
 ----
 
 Install from Source
