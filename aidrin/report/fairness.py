@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from aidrin.file_handling.file_parser import read_file
+from aidrin.constants import FAIRNESS_SENSITIVE_MAX_UNIQUE
 from aidrin.report.common import (
     READINESS_MAX_DETAIL_LIST_ITEMS,
     cap_detail_list,
@@ -24,7 +25,6 @@ from aidrin.structured_data_metrics.statistical_rate import calculate_statistica
 
 # Fairness & Bias tuning constants
 FAIRNESS_SENSITIVE_MIN_UNIQUE = 2
-FAIRNESS_SENSITIVE_MAX_UNIQUE = 30
 FAIRNESS_MAX_SENSITIVE_COLS = 5
 FAIRNESS_ID_UNIQUE_RATIO = 0.9
 FAIRNESS_TARGET_MAX_UNIQUE = 30
