@@ -64,6 +64,37 @@ def _is_column_normal(series: pd.Series) -> bool:
 
 @shared_task(bind=True, ignore_result=False)
 def calc_correlations(self: Task, columns: List[str], file_info, include_visualization=True):
+    """Compute categorical and numerical correlation matrices for selected columns.
+
+    Categorical columns are evaluated with Theil's U via
+    ``dython.nominal.associations``. Numerical columns use Pearson correlation
+    when every selected numerical column passes ``_is_column_normal``, and
+    Spearman correlation otherwise.
+
+    Parameters
+    ----------
+    columns : list of str
+        Column names from the dataset to analyze.
+    file_info : tuple
+        ``(file_path, file_name, file_type)`` describing the dataset to read.
+    include_visualization : bool, default True
+        Whether to generate base64-encoded PNG heatmaps for the categorical
+        and numerical correlation matrices.
+
+    Returns
+    -------
+    dict
+        ``{"Correlations Analysis Categorical": dict,
+        "Correlations Analysis Numerical": dict,
+        "Correlation Scores": dict}`` (including heatmap images, descriptions,
+        and numerical ``"Method"`` when applicable), or ``{"Message": str}`` on
+        error.
+
+    Raises
+    ------
+    Exception
+        If the Celery task exceeds its soft time limit.
+    """
     df = read_file(file_info)
     try:
         # Separate categorical and numerical columns

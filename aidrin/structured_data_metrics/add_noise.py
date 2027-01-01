@@ -9,6 +9,26 @@ import numpy as np
 
 
 def add_laplace_noise(data, epsilon):
+    """Add zero-mean Laplace noise scaled by ``1 / epsilon`` to numeric data.
+
+    Parameters
+    ----------
+    data : array-like, pandas.Series, or pandas.DataFrame
+        Input values supporting vectorized addition with a noise array of
+        length ``len(data)``.
+    epsilon : float
+        Privacy budget controlling the Laplace scale (``1 / epsilon``).
+
+    Returns
+    -------
+    array-like, pandas.Series, or pandas.DataFrame
+        Input data perturbed with Laplace(0, ``1 / epsilon``) noise.
+
+    Raises
+    ------
+    Exception
+        If ``epsilon`` is ``0`` (``"Epsilon cannot be 0"``).
+    """
     try:
         scale = 1 / epsilon
         noise = np.random.laplace(0, scale, len(data))
@@ -25,6 +45,38 @@ def return_noisy_stats(
     include_visualization=True,
     output_path=None,
 ):
+    """Apply Laplace noise to selected columns and return summary statistics.
+
+    Parameters
+    ----------
+    add_noise_columns : list of str
+        Non-empty list of column names to perturb with Laplace noise.
+    epsilon : float
+        Positive privacy budget (``> 0``) used for noise scaling.
+    file_info : str or pandas.DataFrame
+        Serialized JSON dataset string or an already-loaded DataFrame.
+    save_output : bool, default True
+        Whether to save the non-null noisy DataFrame as a CSV file.
+    include_visualization : bool, default True
+        Whether to render and attach a base64-encoded PNG box-plot figure.
+    output_path : str or pathlib.Path, optional
+        Output CSV destination when ``save_output`` is ``True``. Defaults to
+        ``noisy/noisy_data.csv``.
+
+    Returns
+    -------
+    dict
+        Before/after mean and variance entries per column, narrative
+        ``"Description"`` and ``"Graph interpretation"`` fields, save status
+        under ``"Noisy file saved"`` (and ``"Noisy file path"`` when saved),
+        plus optional ``"DP Statistics Visualization"`` (base64 PNG).
+
+    Raises
+    ------
+    Exception
+        If ``epsilon <= 0``, ``add_noise_columns`` is empty, or the dataset has
+        no remaining rows after ``dropna()``.
+    """
     # Convert JSON back to DataFrame if needed, otherwise use DataFrame directly
     import pandas as pd
 

@@ -9,6 +9,29 @@ from celery.exceptions import SoftTimeLimitExceeded
 
 @shared_task(bind=True, ignore_result=False)
 def compare_rep_rates(self: Task, rep_dict, rrr_dict):
+    """Compare observed dataset representation ratios against reference ratios.
+
+    Computes the absolute difference for each shared key present in both
+    ``rep_dict`` and ``rrr_dict`` and renders a stacked horizontal bar chart.
+
+    Parameters
+    ----------
+    rep_dict : dict
+        Dataset representation ratio mapping keyed by formatted category pairs.
+    rrr_dict : dict
+        Expected real-world representation ratio mapping with matching keys.
+
+    Returns
+    -------
+    dict
+        ``{"Comparisons": dict}`` containing per-pair absolute differences and
+        ``"Comparison Visualization"`` as a base64-encoded PNG image.
+
+    Raises
+    ------
+    Exception
+        If the Celery task exceeds its soft time limit.
+    """
     try:
         final_dict = {}
 

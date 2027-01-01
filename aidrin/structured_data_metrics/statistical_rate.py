@@ -22,6 +22,36 @@ plt.ioff()  # Turn off interactive mode
 def calculate_statistical_rates(
     self: Task, y_true_column, sensitive_attribute_column, file_info, include_visualization=True
 ):
+    """Compute per-group class proportions and TSD disparity scores.
+
+    Calculates within-group class proportions across unique values of
+    ``sensitive_attribute_column`` and derives the standard deviation across
+    groups (TSD) for each class label.
+
+    Parameters
+    ----------
+    y_true_column : str
+        Name of the target or class-label column.
+    sensitive_attribute_column : str
+        Name of the sensitive attribute column used to group records.
+    file_info : tuple
+        ``(file_path, file_name, file_type)`` describing the dataset to read.
+    include_visualization : bool, default True
+        Whether to generate and include a base64-encoded PNG grouped bar chart.
+
+    Returns
+    -------
+    dict
+        ``{"Statistical Rates": dict, "TSD scores": dict, "Description": str}``
+        (with ``"Statistical Rate Visualization"`` when
+        ``include_visualization`` is ``True``), or ``{"Error": str}`` on
+        failure.
+
+    Raises
+    ------
+    Exception
+        If the Celery task exceeds its soft time limit.
+    """
     try:
         logger.info("Statistical Rate task started: target=%r, sensitive=%r", y_true_column, sensitive_attribute_column)
         dataframe = read_file(file_info)
