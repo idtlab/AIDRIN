@@ -18,31 +18,34 @@ def conditional_demographic_disparity(self: Task, target, sensitive, accepted_va
     accepted_value: The value in the target feature representing an accepted outcome.
 
     Returns:
-    pd.DataFrame: A DataFrame containing the demographic disparity results for each sensitive group.
+    dict: Each group's share of all accepted and all rejected outcomes, with
+        a disparity flag, or an error message if the metric cannot run.
     """
     try:
         # Validate input data
-        if not target or not sensitive:
+        if target is None or sensitive is None or len(target) == 0 or len(sensitive) == 0:
             return {"Error": "Target and sensitive columns cannot be empty"}
 
         if len(target) != len(sensitive):
             return {"Error": "Target and sensitive columns must have the same length"}
 
-        # Check if accepted_value exists in target data
-        if accepted_value not in target:
+        target_values = pd.Series(target, dtype=object).dropna().unique()
+        matched_value = next((value for value in target_values if value == accepted_value), None)
+        if matched_value is None and isinstance(accepted_value, str):
+            # HTML forms submit text. Match an observed value rather than casting
+            # with the first row's type (which may be missing or boolean).
+            matches = [value for value in target_values if str(value) == accepted_value]
+            if len(matches) == 1:
+                matched_value = matches[0]
+        if matched_value is None:
             return {"Error": f"Accepted value '{accepted_value}' not found in target column"}
-
-        accepted_value = type(target[0])(
-            accepted_value
-        )  # cast accepted_value to the same type as target elements
+        accepted_value = matched_value
 
         logger.info("Computing conditional demographic disparity: %d rows, accepted_value=%r", len(target), accepted_value)
         # Create a DataFrame from the input lists
         df = pd.DataFrame({"target": target, "sensitive": sensitive})
         # Convert target to binary (1 for accepted, 0 for rejected)
-        df["target_binary"] = df["target"].apply(
-            lambda x: 1 if x == accepted_value else 0
-        )
+        df["target_binary"] = df["target"].eq(accepted_value).fillna(False).astype(int)
         # Calculate counts for each group and target combination
         group_counts = (
             df.groupby(["sensitive", "target_binary"]).size().unstack(fill_value=0)
@@ -83,8 +86,8 @@ def conditional_demographic_disparity(self: Task, target, sensitive, accepted_va
 
             # Add results to the dictionary
             results[group] = {
-                f"proportion_{accepted_value}": proportion_rejected,
-                f"proportion_not_{accepted_value}": proportion_accepted,
+                f"proportion_{accepted_value}": proportion_accepted,
+                f"proportion_not_{accepted_value}": proportion_rejected,
                 "disparity": str(disparity),
             }
 

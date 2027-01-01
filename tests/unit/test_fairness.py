@@ -40,10 +40,14 @@ _celery_app.set_default()
 # Imports under test
 # ---------------------------------------------------------------------------
 
+from aidrin.report.fairness import build_fairness_bias_section  # noqa: E402
 from aidrin.structured_data_metrics.class_imbalance import (  # noqa: E402
     calc_imbalance_degree,
     class_distribution_plot,
     imbalance_degree,
+)
+from aidrin.structured_data_metrics.conditional_demo_disp import (  # noqa: E402
+    conditional_demographic_disparity,
 )
 from aidrin.structured_data_metrics.representation_rate import (  # noqa: E402
     calculate_representation_rate,
@@ -412,6 +416,50 @@ class TestRepresentationRateVisualization(unittest.TestCase):
 
         self.assertIsInstance(result, dict)
         self.assertIn("Error", result)
+
+
+class TestConditionalDemographicDisparity(unittest.TestCase):
+
+    def test_outcome_shares_and_disparity(self):
+        cases = [
+            ([1, 1, 1, 0, 0, 0], "1", "1"),
+            ([1, 1, 1, 0, 0, 0], np.int64(1), "1"),
+            (["yes", "yes", "yes", "no", "no", "no"], "yes", "yes"),
+            ([False, False, False, True, True, True], "False", "False"),
+            ([None, 1, 1, 0, 0, 0], "1", "1"),
+        ]
+        for target, accepted_value, label in cases:
+            with self.subTest(target=target, accepted_value=accepted_value):
+                result = conditional_demographic_disparity(
+                    target, ["A", "A", "A", "A", "B", "B"], accepted_value
+                )
+                self.assertIn("Disparities", result, result)
+                group_a = result["Disparities"]["A"]
+                self.assertEqual(group_a[f"proportion_{label}"], 1.0)
+                expected_rejected_share = 0.5 if target[0] is None else 1 / 3
+                self.assertAlmostEqual(group_a[f"proportion_not_{label}"], expected_rejected_share)
+                self.assertEqual(group_a["disparity"], "False")
+                self.assertEqual(result["Disparities"]["B"]["disparity"], "True")
+
+    def test_unknown_accepted_value_is_rejected(self):
+        result = conditional_demographic_disparity([1, 0], ["A", "B"], "unknown")
+        self.assertEqual(result, {"Error": "Accepted value 'unknown' not found in target column"})
+
+    def test_readiness_report_uses_typed_positive_class(self):
+        file_info = _write_csv(pd.DataFrame({
+            "outcome": [1, 1, 1, 1, 0, 0, 0],
+            "gender": ["A", "A", "A", "A", "A", "B", "B"],
+        }))
+        try:
+            section = build_fairness_bias_section(file_info)
+        finally:
+            _clean(file_info[0])
+
+        cdd = section["details"]["cdd"]
+        self.assertEqual(cdd["positive_class"], "1")
+        self.assertEqual(cdd["disparities"]["A"]["proportion_1"], 1.0)
+        self.assertAlmostEqual(cdd["disparities"]["A"]["proportion_not_1"], 1 / 3)
+        self.assertEqual([item["group"] for item in section["needs_attention"]["cdd_disparities"]], ["B"])
 
 
 if __name__ == "__main__":
