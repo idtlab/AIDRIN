@@ -3,6 +3,7 @@
 import math
 import threading
 
+from aidrin.errors import PublicValidationError
 from aidrin.file_handling.collection import (
     CollectionTable,
     SOURCE_COLUMNS,
@@ -81,7 +82,7 @@ def _json_scores(value):
     return value
 
 
-def _assess(table, requests):
+def _assess(table, requests, *, format_metric_error=None):
     from aidrin.headless.api import run_metric
 
     metrics, errors = {}, {}
@@ -104,12 +105,19 @@ def _assess(table, requests):
                               if not (isinstance(key, str) and isinstance(value, str) and key.lower().endswith(" visualization"))}
                 metrics[name] = _json_scores(result)
         except Exception as exc:
-            errors[name] = str(exc)
+            errors[name] = format_metric_error(name, exc) if format_metric_error else str(exc)
     status = "partial" if metrics and errors else "error" if errors else "ok"
     return {"sources": table.sources, "status": status, "metrics": metrics, "errors": errors}
 
 
-def run_collection_metrics(files, metrics, mode="independent"):
+def run_collection_metrics(
+    files,
+    metrics,
+    mode="independent",
+    *,
+    format_input_error=None,
+    format_metric_error=None,
+):
     """Assess an explicit ordered selection with registered tabular metrics.
 
     Independent mode isolates each member, including load failures. Stacked
@@ -117,6 +125,8 @@ def run_collection_metrics(files, metrics, mode="independent"):
     load/schema failure raises before metrics run. Metric failures are explicit
     per-dataset errors. All execution is sequential and in memory. Source
     columns are opt-in for each metric, never silently added to measurements.
+    Adapters may pass ``format_input_error(member, exc)`` and
+    ``format_metric_error(metric_name, exc)`` to log and sanitize exception text.
     """
     if mode not in {"independent", "stacked"}:
         raise ValueError("mode must be independent or stacked")
@@ -131,9 +141,17 @@ def run_collection_metrics(files, metrics, mode="independent"):
         # Grouped timing needs exact times. Other metrics accept the nearest
         # double for excess fractional digits, as single-file reads do.
         grouped = any(request[0] == "grouped_time_series" for request in requests)
-        frames = [member.load(stacked=True, allow_csv_integer_metadata=grouped_only, exact_csv_decimals=grouped)
-                  for member in members]
-        datasets.append(_assess(make_collection_table(members, frames), requests))
+        frames = []
+        for member in members:
+            try:
+                frames.append(
+                    member.load(stacked=True, allow_csv_integer_metadata=grouped_only, exact_csv_decimals=grouped)
+                )
+            except Exception as exc:
+                if format_input_error is None:
+                    raise
+                raise PublicValidationError(format_input_error(member, exc)) from exc
+        datasets.append(_assess(make_collection_table(members, frames), requests, format_metric_error=format_metric_error))
     else:
         for member in members:
             try:
@@ -141,10 +159,11 @@ def run_collection_metrics(files, metrics, mode="independent"):
                 table = CollectionTable(frame, [{
                     "id": member.id, "name": member.display_name, "start_row": 0, "row_count": len(frame),
                 }])
-                datasets.append(_assess(table, requests))
+                datasets.append(_assess(table, requests, format_metric_error=format_metric_error))
             except Exception as exc:
+                message = format_input_error(member, exc) if format_input_error else str(exc)
                 datasets.append({"sources": [{"id": member.id, "name": member.display_name}],
-                                 "status": "error", "metrics": {}, "errors": {"input": str(exc)}})
+                                 "status": "error", "metrics": {}, "errors": {"input": message}})
     return {
         "format": "aidrin.collection-assessment", "version": 1, "mode": mode,
         "selection": selection, "datasets": datasets,
