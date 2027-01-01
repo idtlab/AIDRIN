@@ -51,7 +51,7 @@ def test_readiness_pdf_runtime_error_keeps_install_hint(uploaded_client, caplog)
     def _no_weasyprint(*_args, **_kwargs):
         raise RuntimeError(SECRET)
 
-    with patch("web.readiness.pdf.build_pdf_context", _no_weasyprint):
+    with patch("aidrin.report.pdf.build_pdf_context", _no_weasyprint):
         response = uploaded_client.get("/readiness-report/pdf")
     assert response.status_code == 500
     assert "WeasyPrint" in response.get_json()["message"]

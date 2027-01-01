@@ -903,7 +903,7 @@ def readiness_report_pdf():
     if file_info is None:
         return jsonify({"success": False, "message": "No file uploaded"}), 400
 
-    from web.readiness.pdf import (
+    from aidrin.report.pdf import (
         build_pdf_context,
         pdf_filename,
         render_readiness_report_pdf,
@@ -968,7 +968,7 @@ def readiness_report_pdf():
             download_name=pdf_filename(file_name, full=include_details),
         )
     except RuntimeError as e:
-        # Raised by web.readiness.pdf when WeasyPrint or the logo asset is missing.
+        # Raised by aidrin.report.pdf when WeasyPrint or the logo asset is missing.
         metric_time_log.error("Readiness report PDF error: %s", e, exc_info=True)
         return jsonify({
             "success": False,

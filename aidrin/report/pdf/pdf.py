@@ -940,16 +940,8 @@ def _make_readiness_pdf_url_fetcher(allowed_roots: list[Path]):
     return url_fetcher
 
 
-def render_readiness_report_pdf(context: dict[str, Any], app=None) -> bytes:
-    """Render PDF bytes from a prepared context dict.
-
-    Does not need a Flask app. ``app`` is accepted only for backward
-    compatibility with older call sites and is ignored.
-    """
-    if app is not None and not isinstance(context, dict):
-        # Legacy positional form: render_readiness_report_pdf(app, context)
-        context, app = app, context
-
+def render_readiness_report_pdf(context: dict[str, Any]) -> bytes:
+    """Render PDF bytes from a prepared context dict."""
     HTML, CSS = _weasyprint()
 
     footnotes = FootnoteRegistry()
