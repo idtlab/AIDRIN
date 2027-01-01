@@ -84,6 +84,23 @@ class TestRepresentationRateHighCardinalityGuard(unittest.TestCase):
             {"Column: 'sex', Probability ratio for 'M' to 'F'": 3.0},
         )
 
+    def test_shared_categories_are_counted_per_column(self):
+        """Reversing the column order must preserve both probability ratios."""
+        df = pd.DataFrame({
+            "gender": [0, 0, 0, 1],
+            "employment": [0, 1, 1, 1],
+        })
+        expected = {
+            "Column: 'gender', Probability ratio for '0' to '1'": 3.0,
+            "Column: 'employment', Probability ratio for '1' to '0'": 3.0,
+        }
+        fi = _write_csv(df)
+        self.addCleanup(_clean, fi[0])
+        for columns in (["gender", "employment"], ["employment", "gender"]):
+            with self.subTest(columns=columns):
+                result = calculate_representation_rate.apply(args=(columns, fi)).get()
+                self.assertEqual(result, expected)
+
     def test_boundary_at_max_unique(self):
         # Exactly at the cap: still computed (30 -> 435 unordered pairs)
         df = pd.DataFrame({"cat": [f"cat{i}" for i in range(30)] * 10})
